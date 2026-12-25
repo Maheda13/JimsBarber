@@ -6,8 +6,8 @@
   'use strict';
 
   const LS_DB_KEY     = 'jims_barber_db_v1';
-  const LS_CFG_KEY    = 'jims_barber_cfg_v1';
   const LS_THEME_KEY  = 'jims_barber_theme_v1';
+  const GAS_URL       = 'https://script.google.com/macros/s/AKfycbzKiIxShMod1eKzLJEnUNa9mU2oZmKzdEG-00AwJFCy9rS_wQtxqxBkeA3BMGWAk8ERzA/exec';
 
   const TABLES = ['Users', 'Settings', 'Services', 'Inventory', 'Assets', 'Planning', 'Customers', 'Bookings', 'Sales', 'Expenses', 'Staff', 'Attendance'];
 
@@ -30,8 +30,8 @@
     'Restok Retail', 'Habis Pakai / Consumables', 'Peralatan / Aset', 'Lain-lain'
   ];
 
-  // Runtime state
-  let cfg = loadCfg();
+  // Runtime state (endpoint GAS dikunci di kode)
+  const cfg = Object.freeze({ gasUrl: GAS_URL });
   let db  = loadLocalDB();
   let session = { user: null, pin: '' };
   let ui = {
@@ -238,12 +238,6 @@
   }
 
   // ================= STORAGE & GAS SYNC =================
-  function loadCfg() {
-    try { return JSON.parse(localStorage.getItem(LS_CFG_KEY) || '{}') || {}; }
-    catch (_) { return {}; }
-  }
-  function saveCfg() { localStorage.setItem(LS_CFG_KEY, JSON.stringify(cfg)); }
-
   function loadLocalDB() {
     try {
       const raw = JSON.parse(localStorage.getItem(LS_DB_KEY) || 'null');
@@ -458,34 +452,6 @@
     $('#appShell').classList.add('hidden');
     $('#loginScreen').classList.remove('hidden');
     closeModal();
-  }
-  function openQuickGasModal() {
-    openModal('Koneksi Google Apps Script', `
-      <p style="margin-top:0;font-size:13px;color:var(--muted)">Tempel URL Web App Google Apps Script (akhiran <code>/exec</code>). Kosongkan jika ingin memakai Mode Lokal di browser ini.</p>
-      <label class="field-label">URL Web App GAS</label>
-      <input id="quickGasUrl" type="url" placeholder="https://script.google.com/macros/s/.../exec" value="${esc(cfg.gasUrl || '')}" />
-    `, [
-      { label: 'Batal', cls: 'btn-secondary', onClick: closeModal },
-      { label: 'Simpan & Tes', cls: 'btn-primary', onClick: async () => {
-        const url = $('#quickGasUrl').value.trim();
-        cfg.gasUrl = url; saveCfg();
-        setSyncPill(url ? 'syncing' : 'local', url ? 'Menguji...' : 'Penyimpanan Lokal');
-        if (url) {
-          try {
-            const out = await gasCall({ action: 'ping' });
-            if (!out?.ok) throw new Error(out?.error || 'Respon tidak valid');
-            toast('Berhasil terhubung ke Google Sheets!', 'ok');
-            setSyncPill('online', 'Google Sheets Siap');
-          } catch (e) {
-            toast(`Koneksi gagal: ${e.message}`, 'err');
-            setSyncPill('error', 'Gagal Terhubung');
-          }
-        } else {
-          toast('Beralih ke Mode Lokal.', 'ok');
-        }
-        closeModal();
-      }}
-    ]);
   }
 
   // ================= NAVIGATION =================
@@ -2047,11 +2013,10 @@
         </div>
 
         <div class="card">
-          <div class="card-header"><h3 class="card-title">Koneksi Google Apps Script (GAS) & Backup</h3></div>
-          <label class="field-label">URL Web App GAS (/exec)</label>
-          <input id="stGasUrl" type="url" value="${esc(cfg.gasUrl || '')}" placeholder="https://script.google.com/macros/s/.../exec" />
+          <div class="card-header"><h3 class="card-title">Sinkronisasi Google Sheets & Backup</h3></div>
+          <p style="margin-top:0;font-size:12.5px;color:var(--muted)">Koneksi backend Google Sheets sudah dikunci langsung di kode aplikasi (tidak dapat diubah dari tampilan web).</p>
           <div class="toolbar-group" style="margin-top:10px">
-            <button class="btn btn-primary btn-sm" onclick="JB.saveGasUrl()">Simpan & Tes Koneksi</button>
+            <button class="btn btn-primary btn-sm" onclick="JB.testGas()">Tes Koneksi</button>
             <button class="btn btn-secondary btn-sm" onclick="JB.syncNow()">↻ Tarik Data dari Sheets</button>
           </div>
           <div class="nav-divider" style="background:var(--border);margin:14px 0"></div>
@@ -2062,7 +2027,7 @@
             </label>
             <button class="btn btn-danger-outline btn-sm" onclick="JB.resetAllData()">Reset Kosong</button>
           </div>
-          <p style="font-size:11.5px;color:var(--muted);margin-top:10px">Kosongkan URL GAS untuk tetap bekerja 100% lokal. Lihat <code>README_DEPLOY.md</code> untuk panduan deploy ke GitHub Pages & Google Sheets.</p>
+          <p style="font-size:11.5px;color:var(--muted);margin-top:10px">Saat offline, data tetap tersimpan sementara di browser dan akan tersinkronisasi saat koneksi kembali aktif.</p>
         </div>
       </div>
 
@@ -2277,10 +2242,7 @@
       applyHeaderChrome();
       toast('Pengaturan tersimpan!', 'ok');
     },
-    async saveGasUrl() {
-      const url = $('#stGasUrl').value.trim();
-      cfg.gasUrl = url; saveCfg();
-      if (!url) { setSyncPill('local', 'Penyimpanan Lokal'); toast('URL dikosongkan (Mode Lokal).', 'ok'); return; }
+    async testGas() {
       setSyncPill('syncing', 'Menguji...');
       try {
         const out = await gasCall({ action: 'ping' });
@@ -2337,7 +2299,6 @@
       renderPinDots();
     }));
     $('#btnLoginSubmit').addEventListener('click', attemptLogin);
-    $('#btnOpenGasQuick').addEventListener('click', openQuickGasModal);
     document.addEventListener('keydown', e => {
       if ($('#loginScreen').classList.contains('hidden')) return;
       if (!$('#modalOverlay').classList.contains('hidden')) return;

@@ -220,7 +220,7 @@ textarea { resize: vertical; min-height: 68px; }
 .pin-btn:hover { background: var(--border); }
 .pin-btn:active { transform: scale(0.96); }
 .pin-btn.pin-fn { font-size: 16px; color: var(--muted); }
-.login-foot { display: flex; align-items: center; justify-content: space-between; margin-top: 14px; }
+.login-foot { display: flex; align-items: center; justify-content: center; margin-top: 14px; }
 .login-hint { margin-top: 12px; font-size: 11px; color: var(--muted); text-align: center; }
 
 /* ================= APP SHELL ================= */
