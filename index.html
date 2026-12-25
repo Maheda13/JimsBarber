@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jim's Barber — Manajemen Usaha</title>
+  <meta name="description" content="Aplikasi manajemen barbershop Jim's Barber (Wilayut, Sukodono, Sidoarjo) berbasis GitHub Pages & Google Apps Script." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/motion@12/dist/motion.js"></script>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- ================= LOGIN SCREEN (PIN KEYPAD) ================= -->
+  <div id="loginScreen" class="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">JB</div>
+        <div>
+          <h1>Jim's Barber</h1>
+          <p id="loginShopSub">Wilayut, Sukodono, Sidoarjo</p>
+        </div>
+      </div>
+
+      <p class="login-prompt">Masukkan PIN untuk masuk ke sistem</p>
+      <div class="pin-display" id="pinDisplay" aria-label="PIN">
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+      </div>
+      <div id="loginError" class="login-error hidden"></div>
+
+      <div class="pin-pad">
+        <button type="button" class="pin-btn" data-key="1">1</button>
+        <button type="button" class="pin-btn" data-key="2">2</button>
+        <button type="button" class="pin-btn" data-key="3">3</button>
+        <button type="button" class="pin-btn" data-key="4">4</button>
+        <button type="button" class="pin-btn" data-key="5">5</button>
+        <button type="button" class="pin-btn" data-key="6">6</button>
+        <button type="button" class="pin-btn" data-key="7">7</button>
+        <button type="button" class="pin-btn" data-key="8">8</button>
+        <button type="button" class="pin-btn" data-key="9">9</button>
+        <button type="button" class="pin-btn pin-fn" data-key="clear">C</button>
+        <button type="button" class="pin-btn" data-key="0">0</button>
+        <button type="button" class="pin-btn pin-fn" data-key="back">⌫</button>
+      </div>
+
+      <button type="button" id="btnLoginSubmit" class="btn btn-primary btn-block btn-lg">Masuk</button>
+
+      <div class="login-foot">
+        <span id="loginModeBadge" class="badge badge-neutral">Mode Lokal</span>
+        <button type="button" id="btnOpenGasQuick" class="link-btn">Atur Koneksi GAS</button>
+      </div>
+      <div class="login-hint">
+        PIN awal: Owner <code>1234</code> • Staff <code>0000</code> (segera ubah di Pengaturan)
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= MAIN APP SHELL ================= -->
+  <div id="appShell" class="app-shell hidden">
+    <!-- Sidebar Backdrop (mobile) -->
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden"></div>
+
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">JB</div>
+        <div class="brand-text">
+          <strong id="sideShopName">Jim's Barber</strong>
+          <small id="sideUserRole">Owner</small>
+        </div>
+        <button type="button" id="btnCloseSidebar" class="icon-btn sidebar-close" aria-label="Tutup menu">✕</button>
+      </div>
+
+      <nav id="sideNav" class="sidebar-nav">
+        <button type="button" class="nav-item active" data-view="dashboard" data-roles="owner">
+          <span class="nav-ico">📊</span><span>Dashboard</span>
+        </button>
+        <button type="button" class="nav-item" data-view="pos" data-roles="owner,staff">
+          <span class="nav-ico">✂️</span><span>Kasir (POS)</span>
+        </button>
+        <button type="button" class="nav-item" data-view="planning" data-roles="owner">
+          <span class="nav-ico">🗂️</span><span>Perencanaan & RAB</span>
+        </button>
+        <button type="button" class="nav-item" data-view="expenses" data-roles="owner">
+          <span class="nav-ico">🧾</span><span>Pembelian & OpEx</span>
+        </button>
+        <button type="button" class="nav-item" data-view="inventory" data-roles="owner">
+          <span class="nav-ico">📦</span><span>Inventaris & Aset</span>
+        </button>
+        <button type="button" class="nav-item" data-view="customers" data-roles="owner,staff">
+          <span class="nav-ico">👥</span><span>Pelanggan & Booking</span>
+        </button>
+        <button type="button" class="nav-item" data-view="staff" data-roles="owner,staff">
+          <span class="nav-ico">🪪</span><span id="navStaffLabel">SDM, Absensi & Gaji</span>
+        </button>
+        <button type="button" class="nav-item" data-view="reports" data-roles="owner">
+          <span class="nav-ico">📈</span><span>Laporan & BEP</span>
+        </button>
+        <div class="nav-divider" data-roles="owner"></div>
+        <button type="button" class="nav-item" data-view="settings" data-roles="owner">
+          <span class="nav-ico">⚙️</span><span>Pengaturan</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="syncStatusBox" class="sync-pill local">
+          <span class="dot"></span><span id="syncStatusText">Penyimpanan Lokal</span>
+        </div>
+        <button type="button" id="btnSyncNow" class="btn btn-ghost-light btn-sm btn-block" title="Sinkronisasi dengan Google Sheets">↻ Sinkronisasi</button>
+        <button type="button" id="btnLogout" class="btn btn-outline-light btn-sm btn-block">Keluar</button>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="btnMenuToggle" class="icon-btn menu-toggle" aria-label="Buka menu">☰</button>
+          <div>
+            <h2 id="pageTitle">Dashboard</h2>
+            <p id="pageSub" class="topbar-sub">Ringkasan operasional & keuangan hari ini</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button type="button" id="btnPriceModeToggle" class="mode-pill owner-only" title="Klik untuk ganti Mode Harga Promo / Normal">
+            Mode: <strong id="priceModeLabel">Normal</strong>
+          </button>
+          <span id="liveClock" class="clock-chip"></span>
+          <button type="button" id="btnThemeToggle" class="icon-btn theme-toggle" title="Mode Malam / Terang">🌙</button>
+        </div>
+      </header>
+
+      <!-- Main View Container -->
+      <main id="viewContainer" class="content-area">
+        <!-- Rendered dynamically by app.js -->
+      </main>
+    </div>
+  </div>
+
+  <!-- ================= MODAL DIALOG ================= -->
+  <div id="modalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true">
+    <div id="modalBox" class="modal-box">
+      <div class="modal-header">
+        <h3 id="modalTitle">Judul</h3>
+        <button type="button" id="btnModalClose" class="icon-btn" aria-label="Tutup">✕</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFooter" class="modal-footer"></div>
+    </div>
+  </div>
+
+  <!-- ================= TOAST ================= -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- ================= HIDDEN PRINT AREAS ================= -->
+  <div id="receiptPrintArea" class="print-receipt-area"></div>
+  <div id="reportPrintArea" class="print-report-area"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
