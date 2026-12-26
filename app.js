@@ -7,7 +7,9 @@
 
   const LS_DB_KEY     = 'jims_barber_db_v1';
   const LS_THEME_KEY  = 'jims_barber_theme_v1';
+  const LS_QUEUE_KEY  = 'jims_barber_queue_v1';
   const GAS_URL       = 'https://script.google.com/macros/s/AKfycbzKiIxShMod1eKzLJEnUNa9mU2oZmKzdEG-00AwJFCy9rS_wQtxqxBkeA3BMGWAk8ERzA/exec';
+  const PIN_REGEX     = /^\d{4,6}$/;
 
   const TABLES = ['Users', 'Settings', 'Services', 'Inventory', 'Assets', 'Planning', 'Customers', 'Bookings', 'Sales', 'Expenses', 'Staff', 'Attendance'];
 
@@ -33,6 +35,7 @@
   // Runtime state (endpoint GAS dikunci di kode)
   const cfg = Object.freeze({ gasUrl: GAS_URL });
   let db  = loadLocalDB();
+  let pendingQueue = loadQueue();
   let session = { user: null, pin: '' };
   let ui = {
     view: 'dashboard',
@@ -40,13 +43,21 @@
     posCart: [],
     posFilter: 'all',
     posSearch: '',
+    posCustSearch: '',
     posCustomerId: '',
     posCapsterId: '',
     posPayMethod: 'Tunai',
     posPaid: '',
     posDiscount: 0,
+    posNotes: '',
     posRedeemLoyalty: false,
     posBookingId: '',
+    posCheckingOut: false,
+    custSearch: '',
+    custFilter: 'all',
+    expSearch: '',
+    invSearch: '',
+    lastToday: todayStr(),
     month: currentMonth(),
     attDate: todayStr(),
     charts: {}
@@ -68,6 +79,41 @@
   function num(v) {
     const n = Number(v);
     return Number.isFinite(n) ? n : 0;
+  }
+  function nonNeg(v) { return Math.max(0, num(v)); }
+  function parseItemsJson(sale) {
+    if (!sale) return [];
+    try {
+      const parsed = typeof sale.itemsJson === 'string' ? JSON.parse(sale.itemsJson) : (sale.itemsJson || []);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) { return []; }
+  }
+  function daysSince(isoDate) {
+    if (!isoDate) return Infinity;
+    const p = String(isoDate).slice(0, 10).split('-').map(Number);
+    if (p.length !== 3 || p.some(isNaN)) return Infinity;
+    const dt = new Date(p[0], p[1] - 1, p[2]);
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    return Math.floor((today - dt) / 86400000);
+  }
+  function getLoyaltyTargetItem(cart) {
+    const svcs = (cart || []).filter(it => it.kind === 'service');
+    if (!svcs.length) return null;
+    // Pilih layanan jasa termurah di keranjang (mis. Reguler Cut)
+    return svcs.reduce((min, it) => num(it.price) < num(min.price) ? it : min, svcs[0]);
+  }
+  function isPayrollRecorded(capsterName, ym) {
+    const targetDesc = `Gaji & Bonus ${capsterName} (${monthLabel(ym)})`;
+    return db.Expenses.some(e => e.category === 'Gaji & Bonus Capster' && String(e.description) === targetDesc);
+  }
+  function syncCartPricesToMode() {
+    ui.posCart = ui.posCart.map(it => {
+      if (it.kind !== 'service') return it;
+      const svc = db.Services.find(s => s.id === it.id);
+      if (!svc) return it;
+      return Object.assign({}, it, { price: getServicePrice(svc), cost: num(svc.varCost) });
+    });
   }
   function rp(v) {
     const n = Math.round(num(v));
@@ -254,12 +300,54 @@
     return fresh;
   }
   function saveLocalDB() { localStorage.setItem(LS_DB_KEY, JSON.stringify(db)); }
+  function loadQueue() {
+    try {
+      const q = JSON.parse(localStorage.getItem(LS_QUEUE_KEY) || '[]');
+      return Array.isArray(q) ? q : [];
+    } catch (_) { return []; }
+  }
+  function saveQueue() { localStorage.setItem(LS_QUEUE_KEY, JSON.stringify(pendingQueue)); }
+  function enqueueAction(payload) {
+    pendingQueue.push({ id: uid('q'), payload, createdAt: new Date().toISOString() });
+    saveQueue();
+  }
+  function isNetworkOrRetryableError(err) {
+    const msg = String(err?.message || '');
+    return /failed to fetch|networkerror|http 5\d\d|timeout|load failed/i.test(msg);
+  }
+  async function flushQueue() {
+    if (!cfg.gasUrl || !pendingQueue.length || !session.pin) return { flushed: 0, remaining: pendingQueue.length };
+    let flushed = 0;
+    const remaining = [];
+    for (let i = 0; i < pendingQueue.length; i++) {
+      const job = pendingQueue[i];
+      try {
+        const out = await gasCall(job.payload);
+        if (out?.ok) {
+          flushed++;
+        } else if (/terlalu banyak|akses ditolak/i.test(String(out?.error || ''))) {
+          remaining.push(...pendingQueue.slice(i));
+          break;
+        } else {
+          // Error bisnis permanen (mis. PIN duplikat): jangan blok antrean selamanya
+          toast(`Antrean dilewati (${job.payload?.action}): ${out?.error || 'ditolak server'}`, 'err');
+        }
+      } catch (err) {
+        remaining.push(...pendingQueue.slice(i));
+        break;
+      }
+    }
+    pendingQueue = remaining;
+    saveQueue();
+    return { flushed, remaining: remaining.length };
+  }
 
   function setSyncPill(state, text) {
     const box = $('#syncStatusBox');
     if (!box) return;
+    const qSuffix = pendingQueue.length > 0 ? ` (${pendingQueue.length} antre)` : '';
     box.className = `sync-pill ${state}`;
-    $('#syncStatusText').textContent = text;
+    $('#syncStatusText').textContent = `${text}${qSuffix}`;
     const badge = $('#loginModeBadge');
     if (badge) {
       badge.textContent = cfg.gasUrl ? 'Google Sheets Aktif' : 'Mode Lokal';
@@ -282,6 +370,17 @@
     if (!cfg.gasUrl) { setSyncPill('local', 'Penyimpanan Lokal'); return false; }
     setSyncPill('syncing', 'Menyinkronkan...');
     try {
+      // Kirim antrean offline terlebih dahulu agar perubahan lokal tidak tertindih
+      if (pendingQueue.length > 0) {
+        const fq = await flushQueue();
+        if (fq.remaining > 0) {
+          setSyncPill('error', 'Offline / Antre');
+          if (!silent) toast(`${fq.remaining} perubahan lokal masih menunggu koneksi internet.`, 'err');
+          return false;
+        }
+        if (fq.flushed > 0 && !silent) toast(`${fq.flushed} perubahan offline terkirim ke Sheets!`, 'ok');
+      }
+
       const out = await gasCall({ action: 'syncAll' });
       if (!out || !out.ok) throw new Error(out?.error || 'Gagal sync');
       TABLES.forEach(t => {
@@ -311,14 +410,20 @@
 
     lastUpsertGasOk = true;
     if (cfg.gasUrl) {
+      const payload = { action: 'upsert', sheet: table, item };
       try {
         setSyncPill('syncing', 'Menyimpan...');
-        const out = await gasCall({ action: 'upsert', sheet: table, item });
+        const out = await gasCall(payload);
         if (!out?.ok) throw new Error(out?.error || 'Gagal simpan');
         setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
       } catch (err) {
         lastUpsertGasOk = false;
-        setSyncPill('error', 'Tersimpan Lokal');
+        if (isNetworkOrRetryableError(err)) {
+          enqueueAction(payload);
+          setSyncPill('error', 'Offline / Tersimpan Lokal');
+        } else {
+          setSyncPill('error', 'Ditolak Server');
+        }
         if (!silent) toast(`Tersimpan lokal (GAS: ${err.message})`, 'err');
       }
     }
@@ -329,11 +434,13 @@
     db[table] = db[table].filter(r => String(r.id) !== String(id));
     saveLocalDB();
     if (cfg.gasUrl) {
+      const payload = { action: 'delete', sheet: table, id };
       try {
-        const out = await gasCall({ action: 'delete', sheet: table, id });
+        const out = await gasCall(payload);
         if (!out?.ok) throw new Error(out?.error || 'Gagal hapus');
         setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
       } catch (err) {
+        if (isNetworkOrRetryableError(err)) enqueueAction(payload);
         setSyncPill('error', 'Hapus Lokal');
         toast(`Terhapus lokal (GAS: ${err.message})`, 'err');
       }
@@ -435,7 +542,10 @@
       navigate(ui.view);
       toast(`Selamat datang, ${user.name}!`, 'ok');
     } catch (err) {
-      errEl.textContent = err.message;
+        const msg = /failed to fetch|networkerror/i.test(String(err.message || ''))
+          ? 'Gagal terhubung ke server Google Sheets. Periksa koneksi internet Anda.'
+          : err.message;
+        errEl.textContent = msg;
       errEl.classList.remove('hidden');
       pinBuffer = '';
       renderPinDots();
@@ -501,12 +611,11 @@
   function calcMonthMetrics(ym) {
     const sales = db.Sales.filter(s => String(s.date).startsWith(ym));
     const exps  = db.Expenses.filter(e => String(e.date).startsWith(ym));
-    let serviceRev = 0, retailRev = 0, discount = 0, varCost = 0, retailCost = 0, heads = 0;
+    let serviceRev = 0, retailRev = 0, rawDiscount = 0, varCost = 0, retailCost = 0, heads = 0;
     const paySplit = { Tunai: 0, QRIS: 0, Transfer: 0 };
 
     sales.forEach(s => {
-      let items = [];
-      try { items = typeof s.itemsJson === 'string' ? JSON.parse(s.itemsJson) : (s.itemsJson || []); } catch (_) {}
+      const items = parseItemsJson(s);
       items.forEach(it => {
         const q = num(it.qty);
         const sub = num(it.price) * q;
@@ -519,19 +628,43 @@
           heads += q;
         }
       });
-      discount += num(s.discount);
+      rawDiscount += num(s.discount);
       const pm = s.paymentMethod || 'Tunai';
       paySplit[pm] = (paySplit[pm] || 0) + num(s.total);
     });
 
     const netRevenue = sales.reduce((a, s) => a + num(s.total), 0);
+    // Pastikan Laba Rugi selalu balance walau ada diskon melebihi subtotal
+    const grossRev = serviceRev + retailRev;
+    const discount = grossRev > 0 ? Math.max(0, grossRev - netRevenue) : Math.max(0, rawDiscount);
     const totalExpenses = exps.reduce((a, e) => a + num(e.amount), 0);
-    // Payroll accrued from Staff table (exclude manual "Gaji & Bonus Capster" double count in OpEx if needed)
     const expOpex = exps.filter(e => e.category !== 'Gaji & Bonus Capster' && e.category !== 'Restok Retail' && e.category !== 'Peralatan / Aset').reduce((a, e) => a + num(e.amount), 0);
     const expPayroll = exps.filter(e => e.category === 'Gaji & Bonus Capster').reduce((a, e) => a + num(e.amount), 0);
     const grossProfit = netRevenue - varCost - retailCost;
     const netProfit = grossProfit - expOpex - expPayroll;
-    return { sales, exps, serviceRev, retailRev, discount, netRevenue, varCost, retailCost, grossProfit, totalExpenses, expOpex, expPayroll, netProfit, heads, paySplit };
+    return { sales, exps, serviceRev, retailRev, grossRev, discount, netRevenue, varCost, retailCost, grossProfit, totalExpenses, expOpex, expPayroll, netProfit, heads, paySplit };
+  }
+
+  function calcTopServicesAndPeakHours(ym) {
+    const sales = db.Sales.filter(s => String(s.date).startsWith(ym));
+    const itemMap = {};
+    const hourCounts = {};
+    for (let h = 9; h <= 21; h++) hourCounts[String(h).padStart(2, '0')] = 0;
+
+    sales.forEach(s => {
+      const hr = String(s.time || '').slice(0, 2);
+      if (/^\d{2}$/.test(hr)) hourCounts[hr] = (hourCounts[hr] || 0) + 1;
+      parseItemsJson(s).forEach(it => {
+        const key = `${it.kind || 'service'}:${it.name}`;
+        if (!itemMap[key]) itemMap[key] = { name: it.name, kind: it.kind || 'service', qty: 0, revenue: 0 };
+        itemMap[key].qty += num(it.qty);
+        itemMap[key].revenue += num(it.price) * num(it.qty);
+      });
+    });
+
+    const topItems = Object.values(itemMap).sort((a, b) => b.qty - a.qty || b.revenue - a.revenue);
+    const peakHours = Object.keys(hourCounts).sort().map(h => ({ hour: `${h}:00`, count: hourCounts[h] }));
+    return { topItems, peakHours };
   }
 
   function calcStaffPayroll(ym) {
@@ -540,9 +673,7 @@
       let heads = 0; let gross = 0;
       sales.forEach(s => {
         if (s.capsterId !== st.id) return;
-        let items = [];
-        try { items = typeof s.itemsJson === 'string' ? JSON.parse(s.itemsJson) : (s.itemsJson || []); } catch (_) {}
-        items.forEach(it => {
+        parseItemsJson(s).forEach(it => {
           if (it.kind !== 'retail') {
             heads += num(it.qty);
             gross += num(it.price) * num(it.qty);
@@ -566,7 +697,7 @@
     const todayRev = todaySales.reduce((a, s) => a + num(s.total), 0);
     const lowStock = db.Inventory.filter(i => String(i.active) !== 'false' && num(i.stock) <= num(i.minStock));
     const todayBookings = db.Bookings.filter(b => b.date === today && b.status !== 'Batal');
-    const rabItems = db.Planning.filter(p => p.type === 'RAB' || p.type === 'Belanja');
+    const rabItems = db.Planning.filter(p => (p.type === 'RAB' || p.type === 'Belanja') && p.status !== 'Batal');
     const rabTotal = rabItems.reduce((a, p) => a + num(p.qty) * num(p.actPrice || p.estPrice), 0);
     const rabDone  = rabItems.filter(p => ['Lunas','Selesai'].includes(p.status)).length;
     const payroll  = calcStaffPayroll(ym);
@@ -851,11 +982,18 @@
     const subtotal = ui.posCart.reduce((a, it) => a + it.price * it.qty, 0);
     const cust = db.Customers.find(c => c.id === ui.posCustomerId);
     const canRedeem = cust && num(cust.stamps) >= loyaltyTarget;
-    const firstSvc = ui.posCart.find(it => it.kind === 'service');
-    const loyaltyDisc = (ui.posRedeemLoyalty && canRedeem && firstSvc) ? firstSvc.price : 0;
-    const total = Math.max(0, subtotal - num(ui.posDiscount) - loyaltyDisc);
-    const paid = ui.posPayMethod === 'Tunai' ? num(ui.posPaid || 0) : total;
+    const loyaltyTargetItem = getLoyaltyTargetItem(ui.posCart);
+    const loyaltyDisc = (ui.posRedeemLoyalty && canRedeem && loyaltyTargetItem) ? num(loyaltyTargetItem.price) : 0;
+    const manualDisc = nonNeg(ui.posDiscount);
+    const total = Math.max(0, subtotal - manualDisc - loyaltyDisc);
+    const paid = ui.posPayMethod === 'Tunai' ? nonNeg(ui.posPaid || 0) : total;
     const change = ui.posPayMethod === 'Tunai' ? Math.max(0, paid - total) : 0;
+
+    const sortedCusts = db.Customers.slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'id'));
+    const cq = (ui.posCustSearch || '').trim().toLowerCase();
+    const filteredCusts = cq
+      ? sortedCusts.filter(c => String(c.name).toLowerCase().includes(cq) || String(c.phone || '').includes(cq) || c.id === ui.posCustomerId)
+      : sortedCusts;
 
     const activeStaff = db.Staff.filter(s => String(s.active) !== 'false');
     if ((!ui.posCapsterId || !activeStaff.some(s => s.id === ui.posCapsterId)) && activeStaff.length) {
@@ -900,6 +1038,7 @@
           <div class="card" style="margin-top:16px">
             <div class="card-header">
               <h3 class="card-title">Transaksi Hari Ini (${todaySales.length})</h3>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="JB.openShiftClosing()">🧮 Tutup Kasir</button>
             </div>
             ${todaySales.length === 0 ? `<div class="empty-state" style="padding:18px"><p>Belum ada transaksi hari ini.</p></div>`
             : `<div class="table-wrap"><table>
@@ -914,7 +1053,7 @@
                     <td class="actions">
                       <button class="btn btn-secondary btn-sm" onclick="JB.printReceipt('${esc(s.id)}')">🖨️</button>
                       <button class="btn btn-secondary btn-sm" onclick="JB.waReceipt('${esc(s.id)}')">WA</button>
-                      ${isOwner() ? `<button class="btn btn-danger-outline btn-sm" onclick="JB.delSale('${esc(s.id)}')">Hapus</button>` : ''}
+                      ${isOwner() ? `<button type="button" class="btn btn-danger-outline btn-sm" onclick="JB.voidSale('${esc(s.id)}')">Void</button>` : ''}
                     </td>
                   </tr>`).join('')}
                 </tbody></table></div>`}
@@ -940,10 +1079,11 @@
               <div style="display:flex;gap:4px">
                 <select id="posCustomer" onchange="JB.setPosCustomer(this.value)">
                   <option value="">Walk-in</option>
-                  ${db.Customers.map(c => `<option value="${esc(c.id)}" ${c.id === ui.posCustomerId ? 'selected' : ''}>${esc(c.name)} (${num(c.stamps)}★)</option>`).join('')}
+                  ${filteredCusts.map(c => `<option value="${esc(c.id)}" ${c.id === ui.posCustomerId ? 'selected' : ''}>${esc(c.name)} (${num(c.stamps)}★)</option>`).join('')}
                 </select>
-                <button class="btn btn-secondary btn-sm" title="Tambah Pelanggan Cepat" onclick="JB.openCustomerModal(true)">+</button>
+                <button type="button" class="btn btn-secondary btn-sm" title="Tambah Pelanggan Cepat" onclick="JB.openCustomerModal(true)">+</button>
               </div>
+              ${db.Customers.length > 8 ? `<input id="posCustSearch" type="search" placeholder="Filter pelanggan..." value="${esc(ui.posCustSearch)}" style="margin-top:4px;padding:5px 8px;font-size:12px" />` : ''}
             </div>
           </div>
 
@@ -973,11 +1113,11 @@
           <div class="form-grid" style="gap:8px;margin-bottom:8px">
             <div>
               <label class="field-label">Diskon Tambahan (Rp)</label>
-              <input type="number" min="0" value="${num(ui.posDiscount)}" onchange="JB.setPos('posDiscount', this.value, true)" />
+              <input type="number" min="0" value="${manualDisc}" onchange="JB.setPos('posDiscount', this.value, true)" />
             </div>
             <div>
               <label class="field-label">Catatan</label>
-              <input type="text" id="posNotes" placeholder="Opsional..." />
+              <input type="text" id="posNotes" placeholder="Opsional..." value="${esc(ui.posNotes)}" oninput="JB.setPos('posNotes', this.value)" />
             </div>
           </div>
 
@@ -999,13 +1139,13 @@
             </div>` : ''}
 
           <div class="cart-total-row"><span>Subtotal</span><span>${rp(subtotal)}</span></div>
-          ${loyaltyDisc > 0 ? `<div class="cart-total-row text-ok"><span>Tukar Loyalty (Gratis 1×)</span><span>-${rp(loyaltyDisc)}</span></div>` : ''}
-          ${num(ui.posDiscount) > 0 ? `<div class="cart-total-row text-danger"><span>Diskon Manual</span><span>-${rp(ui.posDiscount)}</span></div>` : ''}
+          ${loyaltyDisc > 0 ? `<div class="cart-total-row text-ok"><span>Tukar Loyalty (${esc(loyaltyTargetItem.name)})</span><span>-${rp(loyaltyDisc)}</span></div>` : ''}
+          ${manualDisc > 0 ? `<div class="cart-total-row text-danger"><span>Diskon Manual</span><span>-${rp(manualDisc)}</span></div>` : ''}
           <div class="cart-total-row cart-grand"><span>TOTAL</span><span id="posTotalDisp">${rp(total)}</span></div>
           ${ui.posPayMethod === 'Tunai' ? `<div class="cart-total-row" style="font-weight:700;color:var(--ok)"><span>Kembalian</span><span id="posChangeDisp">${rp(change)}</span></div>` : ''}
 
-          <button type="button" class="btn btn-accent btn-lg btn-block" style="margin-top:12px" onclick="JB.checkout()" ${ui.posCart.length === 0 ? 'disabled' : ''}>
-            ✓ Simpan Transaksi
+          <button type="button" id="btnPosCheckout" class="btn btn-accent btn-lg btn-block" style="margin-top:12px" onclick="JB.checkout()" ${ui.posCart.length === 0 || ui.posCheckingOut ? 'disabled' : ''}>
+            ${ui.posCheckingOut ? 'Menyimpan...' : '✓ Simpan Transaksi'}
           </button>
         </div>
       </div>
@@ -1018,112 +1158,281 @@
       const inp = $('#posSearch');
       if (inp) { inp.focus(); inp.setSelectionRange(caret, caret); }
     });
+    const custSearchInp = $('#posCustSearch');
+    if (custSearchInp) {
+      custSearchInp.addEventListener('input', e => {
+        ui.posCustSearch = e.target.value;
+        const caret = e.target.selectionStart;
+        renderPOS(root);
+        const inp = $('#posCustSearch');
+        if (inp) { inp.focus(); inp.setSelectionRange(caret, caret); }
+      });
+    }
   }
 
   async function checkoutPOS() {
-    if (!ui.posCart.length) return;
+    if (!ui.posCart.length || ui.posCheckingOut) return;
+
+    // Validasi ulang stok retail sebelum menyimpan transaksi
+    for (const it of ui.posCart) {
+      if (it.kind === 'retail') {
+        const inv = db.Inventory.find(x => x.id === it.id);
+        const avail = inv ? num(inv.stock) : 0;
+        if (num(it.qty) > avail) {
+          toast(`Stok ${it.name} tidak cukup (tersisa ${avail}).`, 'err');
+          return;
+        }
+      }
+    }
+
     const loyaltyTarget = Math.max(1, num(getSetting('loyaltyTarget', '8')));
     const subtotal = ui.posCart.reduce((a, it) => a + it.price * it.qty, 0);
     const cust = db.Customers.find(c => c.id === ui.posCustomerId);
     const canRedeem = cust && num(cust.stamps) >= loyaltyTarget;
-    const firstSvc = ui.posCart.find(it => it.kind === 'service');
-    const loyaltyDisc = (ui.posRedeemLoyalty && canRedeem && firstSvc) ? firstSvc.price : 0;
-    const total = Math.max(0, subtotal - num(ui.posDiscount) - loyaltyDisc);
-    const paid = ui.posPayMethod === 'Tunai' ? (ui.posPaid === '' ? total : num(ui.posPaid)) : total;
+    const loyaltyTargetItem = getLoyaltyTargetItem(ui.posCart);
+    const loyaltyDisc = (ui.posRedeemLoyalty && canRedeem && loyaltyTargetItem) ? num(loyaltyTargetItem.price) : 0;
+    const manualDisc = nonNeg(ui.posDiscount);
+    const total = Math.max(0, subtotal - manualDisc - loyaltyDisc);
+    const paid = ui.posPayMethod === 'Tunai' ? (ui.posPaid === '' ? total : nonNeg(ui.posPaid)) : total;
     if (ui.posPayMethod === 'Tunai' && paid < total) {
       toast('Uang diterima kurang dari total tagihan.', 'err'); return;
     }
-    const change = ui.posPayMethod === 'Tunai' ? paid - total : 0;
-    const capster = db.Staff.find(s => s.id === ui.posCapsterId);
-    const sale = {
-      id: uid('trx'),
-      date: todayStr(),
-      time: nowTimeStr(),
-      customerId: cust ? cust.id : '',
-      customerName: cust ? cust.name : 'Walk-in',
-      capsterId: capster ? capster.id : '',
-      capsterName: capster ? capster.name : '',
-      itemsJson: JSON.stringify(ui.posCart),
-      subtotal,
-      discount: num(ui.posDiscount) + loyaltyDisc,
-      loyaltyUsed: loyaltyDisc > 0 ? 'true' : 'false',
-      total,
-      paymentMethod: ui.posPayMethod,
-      paidAmount: paid,
-      changeAmount: change,
-      priceMode: getSetting('priceMode', 'normal'),
-      notes: $('#posNotes') ? $('#posNotes').value.trim() : '',
-      createdBy: session.user.id
-    };
 
-    // Stock deduction for retail items
-    const inventoryUpdates = [];
-    ui.posCart.forEach(it => {
-      if (it.kind === 'retail') {
-        const inv = db.Inventory.find(x => x.id === it.id);
-        if (inv) {
-          inv.stock = Math.max(0, num(inv.stock) - num(it.qty));
-          inventoryUpdates.push(inv);
+    ui.posCheckingOut = true;
+    const btn = $('#btnPosCheckout');
+    if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan...'; }
+
+    try {
+      const change = ui.posPayMethod === 'Tunai' ? paid - total : 0;
+      const capster = db.Staff.find(s => s.id === ui.posCapsterId);
+      const sale = {
+        id: uid('trx'),
+        date: todayStr(),
+        time: nowTimeStr(),
+        customerId: cust ? cust.id : '',
+        customerName: cust ? cust.name : 'Walk-in',
+        capsterId: capster ? capster.id : '',
+        capsterName: capster ? capster.name : '',
+        itemsJson: JSON.stringify(ui.posCart),
+        subtotal,
+        discount: Math.min(subtotal, manualDisc + loyaltyDisc),
+        loyaltyUsed: loyaltyDisc > 0 ? 'true' : 'false',
+        total,
+        paymentMethod: ui.posPayMethod,
+        paidAmount: paid,
+        changeAmount: change,
+        priceMode: getSetting('priceMode', 'normal'),
+        notes: (ui.posNotes || '').trim(),
+        createdBy: session.user.id
+      };
+
+      // Stock deduction for retail items
+      const inventoryUpdates = [];
+      ui.posCart.forEach(it => {
+        if (it.kind === 'retail') {
+          const inv = db.Inventory.find(x => x.id === it.id);
+          if (inv) {
+            inv.stock = Math.max(0, num(inv.stock) - num(it.qty));
+            inventoryUpdates.push(inv);
+          }
+        }
+      });
+
+      // Update customer loyalty (redeem memotong target, layanan berbayar tambahan tetap dapat stempel)
+      let updatedCust = null;
+      if (cust) {
+        const svcQty = ui.posCart.filter(i => i.kind === 'service').reduce((a, i) => a + i.qty, 0);
+        cust.visits = num(cust.visits) + 1;
+        cust.totalSpent = num(cust.totalSpent) + total;
+        cust.lastVisit = sale.date;
+        if (loyaltyDisc > 0) {
+          cust.stamps = Math.max(0, num(cust.stamps) - loyaltyTarget) + Math.max(0, svcQty - 1);
+        } else {
+          cust.stamps = num(cust.stamps) + svcQty;
+        }
+        updatedCust = cust;
+      }
+
+      // Mark booking done if linked
+      let updatedBooking = null;
+      if (ui.posBookingId) {
+        const bk = db.Bookings.find(b => b.id === ui.posBookingId);
+        if (bk) { bk.status = 'Selesai'; updatedBooking = bk; }
+      }
+
+      db.Sales.push(sale);
+      saveLocalDB();
+
+      if (cfg.gasUrl) {
+        const payload = { action: 'saveSaleBundle', sale, inventoryUpdates, customer: updatedCust, booking: updatedBooking };
+        try {
+          setSyncPill('syncing', 'Menyimpan transaksi...');
+          const out = await gasCall(payload);
+          if (!out?.ok) throw new Error(out?.error || 'Gagal simpan transaksi');
+          setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
+        } catch (err) {
+          if (isNetworkOrRetryableError(err)) enqueueAction(payload);
+          setSyncPill('error', 'Tersimpan Lokal');
+          toast(`Transaksi tersimpan lokal (GAS: ${err.message})`, 'err');
         }
       }
-    });
 
-    // Update customer loyalty
-    let updatedCust = null;
-    if (cust) {
-      const svcQty = ui.posCart.filter(i => i.kind === 'service').reduce((a, i) => a + i.qty, 0);
-      cust.visits = num(cust.visits) + 1;
-      cust.totalSpent = num(cust.totalSpent) + total;
-      cust.lastVisit = sale.date;
-      if (loyaltyDisc > 0) cust.stamps = Math.max(0, num(cust.stamps) - loyaltyTarget);
-      else cust.stamps = num(cust.stamps) + svcQty;
-      updatedCust = cust;
+      // Reset cart
+      ui.posCart = []; ui.posCustomerId = ''; ui.posCustSearch = ''; ui.posPaid = ''; ui.posDiscount = 0; ui.posNotes = ''; ui.posRedeemLoyalty = false; ui.posBookingId = '';
+      renderPOS($('#viewContainer'));
+      toast(`Transaksi ${rp(total)} berhasil disimpan!`, 'ok');
+
+      // Post-checkout receipt modal
+      openModal('Transaksi Berhasil ✓', `
+        <div style="text-align:center;padding:8px 0">
+          <div style="font-size:13px;color:var(--muted)">Total Pembayaran (${esc(sale.paymentMethod)})</div>
+          <div style="font-size:30px;font-weight:800;color:var(--navy);margin:4px 0">${rp(sale.total)}</div>
+          ${sale.paymentMethod === 'Tunai' ? `<div style="font-size:14px;color:var(--ok);font-weight:700">Kembalian: ${rp(sale.changeAmount)}</div>` : ''}
+        </div>
+      `, [
+        { label: 'Tutup', cls: 'btn-secondary', onClick: closeModal },
+        { label: 'Kirim WA', cls: 'btn-ok', onClick: () => waReceipt(sale.id) },
+        { label: '🖨️ Cetak Struk', cls: 'btn-primary', onClick: () => printReceipt(sale.id) }
+      ]);
+    } finally {
+      ui.posCheckingOut = false;
+      const doneBtn = $('#btnPosCheckout');
+      if (doneBtn) { doneBtn.disabled = ui.posCart.length === 0; doneBtn.textContent = '✓ Simpan Transaksi'; }
     }
+  }
 
-    // Mark booking done if linked
-    let updatedBooking = null;
-    if (ui.posBookingId) {
-      const bk = db.Bookings.find(b => b.id === ui.posBookingId);
-      if (bk) { bk.status = 'Selesai'; updatedBooking = bk; }
-    }
+  function voidSale(id) {
+    const sale = db.Sales.find(s => s.id === id);
+    if (!sale) return;
+    confirmDialog('Void / Batalkan Transaksi?', `Batalkan transaksi #${sale.id.slice(-5)} (${rp(sale.total)})? Stok produk retail dan stempel/kunjungan pelanggan akan dikembalikan otomatis.`, async () => {
+      const items = parseItemsJson(sale);
+      const inventoryUpdates = [];
+      items.forEach(it => {
+        if (it.kind === 'retail') {
+          const inv = db.Inventory.find(x => x.id === it.id);
+          if (inv) {
+            inv.stock = num(inv.stock) + num(it.qty);
+            inventoryUpdates.push(inv);
+          }
+        }
+      });
 
-    db.Sales.push(sale);
-    saveLocalDB();
-
-    if (cfg.gasUrl) {
-      try {
-        setSyncPill('syncing', 'Menyimpan transaksi...');
-        const out = await gasCall({ action: 'saveSaleBundle', sale, inventoryUpdates, customer: updatedCust, booking: updatedBooking });
-        if (!out?.ok) throw new Error(out?.error || 'Gagal simpan transaksi');
-        setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
-      } catch (err) {
-        setSyncPill('error', 'Tersimpan Lokal');
-        toast(`Transaksi tersimpan lokal (GAS: ${err.message})`, 'err');
+      let updatedCust = null;
+      if (sale.customerId) {
+        const cust = db.Customers.find(c => c.id === sale.customerId);
+        if (cust) {
+          const lt = Math.max(1, num(getSetting('loyaltyTarget', '8')));
+          const svcQty = items.filter(i => i.kind !== 'retail').reduce((a, i) => a + num(i.qty), 0);
+          cust.visits = Math.max(0, num(cust.visits) - 1);
+          cust.totalSpent = Math.max(0, num(cust.totalSpent) - num(sale.total));
+          if (String(sale.loyaltyUsed) === 'true') {
+            cust.stamps = Math.max(0, num(cust.stamps) - Math.max(0, svcQty - 1)) + lt;
+          } else {
+            cust.stamps = Math.max(0, num(cust.stamps) - svcQty);
+          }
+          updatedCust = cust;
+        }
       }
-    }
 
-    // Reset cart
-    ui.posCart = []; ui.posCustomerId = ''; ui.posPaid = ''; ui.posDiscount = 0; ui.posRedeemLoyalty = false; ui.posBookingId = '';
-    renderPOS($('#viewContainer'));
-    toast(`Transaksi ${rp(total)} berhasil disimpan!`, 'ok');
+      db.Sales = db.Sales.filter(s => s.id !== id);
+      saveLocalDB();
 
-    // Post-checkout receipt modal
-    openModal('Transaksi Berhasil ✓', `
-      <div style="text-align:center;padding:8px 0">
-        <div style="font-size:13px;color:var(--muted)">Total Pembayaran (${esc(sale.paymentMethod)})</div>
-        <div style="font-size:30px;font-weight:800;color:var(--navy);margin:4px 0">${rp(sale.total)}</div>
-        ${sale.paymentMethod === 'Tunai' ? `<div style="font-size:14px;color:var(--ok);font-weight:700">Kembalian: ${rp(sale.changeAmount)}</div>` : ''}
+      if (cfg.gasUrl) {
+        const payload = { action: 'voidSale', saleId: id, inventoryUpdates, customer: updatedCust };
+        try {
+          setSyncPill('syncing', 'Membatalkan transaksi...');
+          const out = await gasCall(payload);
+          if (!out?.ok) throw new Error(out?.error || 'Gagal void transaksi');
+          setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
+        } catch (err) {
+          if (isNetworkOrRetryableError(err)) enqueueAction(payload);
+          setSyncPill('error', 'Void Lokal');
+          toast(`Void tersimpan lokal (GAS: ${err.message})`, 'err');
+        }
+      }
+      renderPOS($('#viewContainer'));
+      toast('Transaksi dibatalkan & stok/loyalty dikembalikan.', 'ok');
+    });
+  }
+
+  function openShiftClosing() {
+    const today = todayStr();
+    const sales = db.Sales.filter(s => s.date === today);
+    let tunai = 0, qris = 0, transfer = 0, heads = 0, retailQty = 0;
+    sales.forEach(s => {
+      const pm = s.paymentMethod || 'Tunai';
+      if (pm === 'QRIS') qris += num(s.total);
+      else if (pm === 'Transfer') transfer += num(s.total);
+      else tunai += num(s.total);
+      parseItemsJson(s).forEach(it => {
+        if (it.kind === 'retail') retailQty += num(it.qty);
+        else heads += num(it.qty);
+      });
+    });
+    const totalAll = tunai + qris + transfer;
+
+    openModal(`Tutup Kasir — ${formatDateID(today)}`, `
+      <div class="table-wrap" style="margin-bottom:12px"><table>
+        <tbody>
+          <tr><td>Total Transaksi / Kepala</td><td class="num"><b>${sales.length}</b> trx / <b>${heads}</b> kepala</td></tr>
+          <tr><td>Produk Retail Terjual</td><td class="num">${retailQty} unit</td></tr>
+          <tr><td>Penerimaan Tunai (Sistem)</td><td class="num"><b>${rp(tunai)}</b></td></tr>
+          <tr><td>Penerimaan QRIS</td><td class="num">${rp(qris)}</td></tr>
+          <tr><td>Penerimaan Transfer</td><td class="num">${rp(transfer)}</td></tr>
+          <tr class="row-total"><td>TOTAL OMZET HARI INI</td><td class="num">${rp(totalAll)}</td></tr>
+        </tbody>
+      </table></div>
+      <div class="form-grid">
+        <div>
+          <label class="field-label">Modal Awal Laci (Rp)</label>
+          <input id="scOpenCash" type="number" min="0" value="0" />
+        </div>
+        <div>
+          <label class="field-label">Uang Fisik Laci Saat Tutup (Rp)</label>
+          <input id="scActualCash" type="number" min="0" value="${tunai}" />
+        </div>
+        <div class="span-2">
+          <div id="scDiffBox" class="alert-bar alert-info" style="margin:0">
+            <span>Selisih Kas Tunai: <b id="scDiffVal">${rp(0)}</b></span>
+            <span id="scDiffStatus" class="badge badge-ok">Pas</span>
+          </div>
+        </div>
+        <div class="span-2">
+          <label class="field-label">Catatan Shift</label>
+          <input id="scNotes" placeholder="mis. Uang kas disetor ke Owner" />
+        </div>
       </div>
     `, [
       { label: 'Tutup', cls: 'btn-secondary', onClick: closeModal },
-      { label: 'Kirim WA', cls: 'btn-ok', onClick: () => waReceipt(sale.id) },
-      { label: '🖨️ Cetak Struk', cls: 'btn-primary', onClick: () => printReceipt(sale.id) }
+      { label: 'Kirim Rekap WA', cls: 'btn-ok', onClick: () => {
+        const openCash = nonNeg($('#scOpenCash').value);
+        const actualCash = nonNeg($('#scActualCash').value);
+        const expected = openCash + tunai;
+        const diff = actualCash - expected;
+        const note = $('#scNotes').value.trim();
+        const msg = `*REKAP TUTUP KASIR — ${getSetting('shopName', "Jim's Barber")}*\nTanggal: ${formatDateID(today)} (${nowTimeStr()} WIB)\nKasir: ${session.user.name}\n\nTransaksi: ${sales.length} | Kepala: ${heads} | Retail: ${retailQty}\nTunai (Sistem): ${rp(tunai)}\nQRIS: ${rp(qris)}\nTransfer: ${rp(transfer)}\n*TOTAL OMZET: ${rp(totalAll)}*\n\nModal Awal Laci: ${rp(openCash)}\nUang Seharusnya: ${rp(expected)}\nUang Fisik Laci: ${rp(actualCash)}\nSelisih: ${diff >= 0 ? '+' : ''}${rp(diff)}${note ? `\nCatatan: ${note}` : ''}`;
+        openWA(getSetting('phone', ''), msg);
+      }}
     ]);
+
+    const calcDiff = () => {
+      const expected = nonNeg($('#scOpenCash')?.value) + tunai;
+      const actual = nonNeg($('#scActualCash')?.value);
+      const diff = actual - expected;
+      const valEl = $('#scDiffVal');
+      const stEl = $('#scDiffStatus');
+      if (valEl) valEl.textContent = `${diff > 0 ? '+' : ''}${rp(diff)}`;
+      if (stEl) {
+        stEl.textContent = diff === 0 ? 'Pas' : (diff > 0 ? 'Lebih' : 'Kurang');
+        stEl.className = `badge ${diff === 0 ? 'badge-ok' : (diff > 0 ? 'badge-warn' : 'badge-danger')}`;
+      }
+    };
+    $('#scOpenCash')?.addEventListener('input', calcDiff);
+    $('#scActualCash')?.addEventListener('input', calcDiff);
   }
 
   function buildReceiptText(sale) {
-    let items = [];
-    try { items = typeof sale.itemsJson === 'string' ? JSON.parse(sale.itemsJson) : (sale.itemsJson || []); } catch (_) {}
+    const items = parseItemsJson(sale);
     const lines = [
       `*${getSetting('shopName', "Jim's Barber")}*`,
       getSetting('address', ''),
@@ -1141,6 +1450,8 @@
     }
     const cust = db.Customers.find(c => c.id === sale.customerId);
     if (cust) lines.push(`Stempel Loyalty: ${num(cust.stamps)}/${getSetting('loyaltyTarget', '8')}`);
+    const mapsUrl = getSetting('mapsUrl', '').trim();
+    if (mapsUrl) lines.push('', `Suka dengan pelayanan kami? Bantu kasih ulasan ⭐ di Google Maps:\n${mapsUrl}`);
     lines.push('', getSetting('receiptFooter', 'Terima kasih telah berkunjung!'));
     return lines.join('\n');
   }
@@ -1153,9 +1464,9 @@
   function printReceipt(id) {
     const sale = db.Sales.find(s => s.id === id);
     if (!sale) return;
-    let items = [];
-    try { items = typeof sale.itemsJson === 'string' ? JSON.parse(sale.itemsJson) : (sale.itemsJson || []); } catch (_) {}
+    const items = parseItemsJson(sale);
     const cust = db.Customers.find(c => c.id === sale.customerId);
+    const mapsUrl = getSetting('mapsUrl', '').trim();
     $('#receiptPrintArea').innerHTML = `
       <div class="rcpt-center rcpt-bold" style="font-size:14px">${esc(getSetting('shopName', "Jim's Barber"))}</div>
       <div class="rcpt-center">${esc(getSetting('address', ''))}</div>
@@ -1171,6 +1482,7 @@
       <div class="rcpt-row rcpt-bold"><span>TOTAL (${esc(sale.paymentMethod)})</span><span>${rp(sale.total)}</span></div>
       ${sale.paymentMethod === 'Tunai' ? `<div class="rcpt-row"><span>Bayar</span><span>${rp(sale.paidAmount)}</span></div><div class="rcpt-row"><span>Kembali</span><span>${rp(sale.changeAmount)}</span></div>` : ''}
       ${cust ? `<div class="rcpt-center" style="margin-top:4px">Loyalty: ${num(cust.stamps)}/${esc(getSetting('loyaltyTarget','8'))} stempel</div>` : ''}
+      ${mapsUrl ? `<div class="rcpt-center" style="margin-top:4px;font-size:10px">Ulas kami di Google Maps ⭐<br>${esc(mapsUrl)}</div>` : ''}
       <div class="rcpt-hr"></div>
       <div class="rcpt-center">${esc(getSetting('receiptFooter', 'Terima kasih telah berkunjung!'))}</div>
     `;
@@ -1183,7 +1495,8 @@
   function renderPlanning(root) {
     const tab = ui.subTab.planning || 'rab';
     const budget = num(getSetting('capitalBudget', '0'));
-    const allMoney = db.Planning.filter(p => p.type === 'RAB' || p.type === 'Belanja');
+    const allMoney = db.Planning.filter(p => (p.type === 'RAB' || p.type === 'Belanja') && p.status !== 'Batal');
+    const cancelledMoney = db.Planning.filter(p => (p.type === 'RAB' || p.type === 'Belanja') && p.status === 'Batal').length;
     const estSum = allMoney.reduce((a, p) => a + num(p.qty) * num(p.estPrice), 0);
     const actSum = allMoney.reduce((a, p) => a + num(p.qty) * num(p.actPrice || p.estPrice), 0);
     const paidSum = allMoney.filter(p => ['Lunas','Selesai'].includes(p.status)).reduce((a, p) => a + num(p.qty) * num(p.actPrice || p.estPrice), 0);
@@ -1251,7 +1564,7 @@
                   </td>
                 </tr>`;
               }).join('')}
-              <tr class="row-total"><td colspan="3">TOTAL</td><td class="num">${rp(estSum)}</td><td class="num">${rp(actSum)}</td><td class="num">${rp(actSum - estSum)}</td><td colspan="2"></td></tr>
+              <tr class="row-total"><td colspan="3">TOTAL${cancelledMoney > 0 ? ` <small class="text-muted">(kecuali ${cancelledMoney} batal)</small>` : ''}</td><td class="num">${rp(estSum)}</td><td class="num">${rp(actSum)}</td><td class="num">${rp(actSum - estSum)}</td><td colspan="2"></td></tr>
               </tbody></table></div>`}
       </div>
     `;
@@ -1321,8 +1634,8 @@
         if (!name) { toast('Nama item wajib diisi.', 'err'); return; }
         await upsertRecord('Planning', {
           id: id || uid('pln'), type: $('#plType').value, category: $('#plCat').value.trim(),
-          name, qty: num($('#plQty').value) || 1, estPrice: num($('#plEst').value),
-          actPrice: num($('#plAct').value), status: $('#plStatus').value,
+          name, qty: Math.max(0.01, num($('#plQty').value) || 1), estPrice: nonNeg($('#plEst').value),
+          actPrice: nonNeg($('#plAct').value), status: $('#plStatus').value,
           dueDate: $('#plDue').value, pic: $('#plPic').value.trim(), notes: $('#plNotes').value.trim()
         });
         closeModal(); renderPlanning($('#viewContainer')); toast('Tersimpan!', 'ok');
@@ -1332,21 +1645,26 @@
 
   // ================= 4. PEMBELIAN & OPEX =================
   function renderExpenses(root) {
-    const list = db.Expenses.filter(e => String(e.date).startsWith(ui.month)).slice().reverse();
+    const monthList = db.Expenses.filter(e => String(e.date).startsWith(ui.month)).slice().reverse();
+    const q = (ui.expSearch || '').trim().toLowerCase();
+    const list = q
+      ? monthList.filter(e => `${e.category} ${e.description} ${e.vendor} ${e.notes}`.toLowerCase().includes(q))
+      : monthList;
     const sum = list.reduce((a, e) => a + num(e.amount), 0);
     root.innerHTML = `
       <div class="card">
         <div class="toolbar">
           <div class="toolbar-group">
             <input type="month" value="${ui.month}" onchange="JB.setMonth(this.value)" />
+            <input id="expSearch" type="search" placeholder="Cari keterangan / vendor..." value="${esc(ui.expSearch)}" />
             <span class="badge badge-navy">Total ${monthLabel(ui.month)}: ${rp(sum)}</span>
           </div>
           <div class="toolbar-group">
-            <button class="btn btn-secondary btn-sm" onclick="JB.exportExpenses()">Export CSV</button>
-            <button class="btn btn-primary btn-sm" onclick="JB.openExpenseModal()">+ Catat Pembelian / Biaya</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="JB.exportExpenses()">Export CSV</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="JB.openExpenseModal()">+ Catat Pembelian / Biaya</button>
           </div>
         </div>
-        ${list.length === 0 ? `<div class="empty-state"><div class="empty-ico">🧾</div><strong>Belum ada pengeluaran di ${monthLabel(ui.month)}</strong><p>Catat listrik, air, WiFi, laundry, gaji, atau restok produk retail (stok otomatis bertambah!).</p><button class="btn btn-primary btn-sm" onclick="JB.openExpenseModal()">+ Catat Sekarang</button></div>`
+        ${list.length === 0 ? `<div class="empty-state"><div class="empty-ico">🧾</div><strong>${q ? 'Tidak ada hasil pencarian' : `Belum ada pengeluaran di ${monthLabel(ui.month)}`}</strong><p>Catat listrik, air, WiFi, laundry, gaji, atau restok produk retail (stok otomatis bertambah!).</p><button type="button" class="btn btn-primary btn-sm" onclick="JB.openExpenseModal()">+ Catat Sekarang</button></div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>Tanggal</th><th>Kategori</th><th>Keterangan</th><th>Vendor</th><th>Bayar</th><th class="num">Nominal</th><th class="actions">Aksi</th></tr></thead>
             <tbody>${list.map(e => `<tr>
@@ -1357,14 +1675,56 @@
               <td>${esc(e.paymentMethod || '-')}</td>
               <td class="num"><b>${rp(e.amount)}</b></td>
               <td class="actions">
-                <button class="btn btn-secondary btn-sm" onclick="JB.openExpenseModal('${esc(e.id)}')">Edit</button>
-                <button class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Expenses','${esc(e.id)}')">Hapus</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="JB.openExpenseModal('${esc(e.id)}')">Edit</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" onclick="JB.delExpense('${esc(e.id)}')">Hapus</button>
               </td>
             </tr>`).join('')}
             <tr class="row-total"><td colspan="5">TOTAL PENGELUARAN</td><td class="num">${rp(sum)}</td><td></td></tr>
             </tbody></table></div>`}
       </div>
     `;
+    const sInp = $('#expSearch');
+    if (sInp) {
+      sInp.addEventListener('input', e => {
+        ui.expSearch = e.target.value;
+        const caret = e.target.selectionStart;
+        renderExpenses(root);
+        const inp = $('#expSearch');
+        if (inp) { inp.focus(); inp.setSelectionRange(caret, caret); }
+      });
+    }
+  }
+  function delExpense(id) {
+    const e = db.Expenses.find(x => x.id === id);
+    if (!e) return;
+    const isRestock = e.inventoryId && num(e.qty) > 0;
+    const inv = isRestock ? db.Inventory.find(x => x.id === e.inventoryId) : null;
+    const msg = inv
+      ? `Hapus "${e.description}"? Stok "${inv.name}" akan dikurangi kembali sebanyak ${num(e.qty)} ${inv.unit || 'pcs'}.`
+      : `Yakin ingin menghapus pengeluaran "${e.description}"?`;
+    confirmDialog('Hapus Pengeluaran', msg, async () => {
+      let invUpdated = null;
+      if (inv) {
+        inv.stock = Math.max(0, num(inv.stock) - num(e.qty));
+        invUpdated = inv;
+      }
+      db.Expenses = db.Expenses.filter(x => x.id !== id);
+      saveLocalDB();
+      if (cfg.gasUrl) {
+        const payload = { action: 'deleteExpenseBundle', expenseId: id, inventory: invUpdated };
+        try {
+          const out = await gasCall(payload);
+          if (!out?.ok) throw new Error(out?.error || 'Gagal hapus');
+          setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
+        } catch (err) {
+          if (isNetworkOrRetryableError(err)) enqueueAction(payload);
+          setSyncPill('error', 'Hapus Lokal');
+          toast(`Terhapus lokal (GAS: ${err.message})`, 'err');
+        }
+      }
+      renderExpenses($('#viewContainer'));
+      toast(invUpdated ? 'Pengeluaran dihapus & stok dikembalikan.' : 'Pengeluaran dihapus.', 'ok');
+    });
   }
   function openExpenseModal(id = null) {
     const e = id ? db.Expenses.find(x => x.id === id) : { date: todayStr(), type: 'OpEx', category: 'Listrik PLN', description: '', inventoryId: '', qty: 0, amount: 0, paymentMethod: 'Tunai', vendor: '', notes: '' };
@@ -1396,16 +1756,16 @@
       { label: 'Batal', cls: 'btn-secondary', onClick: closeModal },
       { label: 'Simpan', cls: 'btn-primary', onClick: async () => {
         const desc = $('#exDesc').value.trim();
-        const amt = num($('#exAmt').value);
-        if (!desc || amt <= 0) { toast('Keterangan & nominal wajib diisi.', 'err'); return; }
+        const amt = nonNeg($('#exAmt').value);
+        if (!desc || amt <= 0) { toast('Keterangan & nominal (>0) wajib diisi.', 'err'); return; }
         const invId = $('#exInv').value;
-        const qty = num($('#exQty').value);
+        const qty = nonNeg($('#exQty').value);
         const item = {
           id: id || uid('exp'), date: $('#exDate').value || todayStr(),
           type: invId ? 'Pembelian' : 'OpEx', category: $('#exCat').value,
           description: desc, inventoryId: invId, qty: invId ? qty : 0, amount: amt,
           paymentMethod: $('#exPay').value, vendor: $('#exVendor').value.trim(),
-          notes: $('#exNotes').value.trim(), createdBy: session.user.id
+          notes: $('#exNotes').value.trim(), createdBy: (id && e.createdBy) ? e.createdBy : session.user.id
         };
         let invUpdated = null;
         if (!id && invId && qty > 0) {
@@ -1419,12 +1779,25 @@
         const idx = db.Expenses.findIndex(x => x.id === item.id);
         if (idx >= 0) db.Expenses[idx] = item; else db.Expenses.push(item);
         saveLocalDB();
+        let expGasOk = true;
         if (cfg.gasUrl) {
-          try { await gasCall({ action: 'saveExpenseBundle', expense: item, inventory: invUpdated }); setSyncPill('online', `Google Sheets • ${nowTimeStr()}`); }
-          catch (err) { toast(`Tersimpan lokal (GAS: ${err.message})`, 'err'); }
+          const payload = { action: 'saveExpenseBundle', expense: item, inventory: invUpdated };
+          try {
+            setSyncPill('syncing', 'Menyimpan...');
+            const out = await gasCall(payload);
+            if (!out?.ok) throw new Error(out?.error || 'Gagal menyimpan pengeluaran');
+            setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
+          } catch (err) {
+            expGasOk = false;
+            if (isNetworkOrRetryableError(err)) enqueueAction(payload);
+            setSyncPill('error', 'Tersimpan Lokal');
+            toast(`Tersimpan lokal (GAS: ${err.message})`, 'err');
+          }
         }
         closeModal(); renderExpenses($('#viewContainer'));
-        toast(invUpdated ? 'Pengeluaran disimpan & stok otomatis bertambah!' : 'Pengeluaran tersimpan!', 'ok');
+        if (expGasOk) {
+          toast(invUpdated ? 'Pengeluaran disimpan & stok otomatis bertambah!' : 'Pengeluaran tersimpan!', 'ok');
+        }
       }}
     ]);
   }
@@ -1434,42 +1807,59 @@
     const tab = ui.subTab.inventory || 'stock';
     root.innerHTML = `
       <div class="tabs">
-        <button class="tab-btn ${tab === 'stock' ? 'active' : ''}" onclick="JB.subTab('inventory','stock')">Stok Retail & Habis Pakai (${db.Inventory.length})</button>
-        <button class="tab-btn ${tab === 'assets' ? 'active' : ''}" onclick="JB.subTab('inventory','assets')">Inventaris Aset Tetap (${db.Assets.length})</button>
+        <button type="button" class="tab-btn ${tab === 'stock' ? 'active' : ''}" onclick="JB.subTab('inventory','stock')">Stok Retail & Habis Pakai (${db.Inventory.length})</button>
+        <button type="button" class="tab-btn ${tab === 'assets' ? 'active' : ''}" onclick="JB.subTab('inventory','assets')">Inventaris Aset Tetap (${db.Assets.length})</button>
       </div>
       ${tab === 'stock' ? renderStockTab() : renderAssetsTab()}
     `;
+    const sInp = $('#invSearch');
+    if (sInp) {
+      sInp.addEventListener('input', e => {
+        ui.invSearch = e.target.value;
+        const caret = e.target.selectionStart;
+        renderInventory(root);
+        const inp = $('#invSearch');
+        if (inp) { inp.focus(); inp.setSelectionRange(caret, caret); }
+      });
+    }
   }
   function renderStockTab() {
-    const list = db.Inventory;
-    const totalVal = list.reduce((a, i) => a + num(i.stock) * num(i.costPrice), 0);
+    const q = (ui.invSearch || '').trim().toLowerCase();
+    const list = q
+      ? db.Inventory.filter(i => `${i.sku} ${i.name} ${i.type}`.toLowerCase().includes(q))
+      : db.Inventory;
+    const totalVal = db.Inventory.filter(i => String(i.active) !== 'false').reduce((a, i) => a + num(i.stock) * num(i.costPrice), 0);
     return `
       <div class="card">
         <div class="toolbar">
-          <span class="badge badge-navy">Nilai Stok (HPP): ${rp(totalVal)}</span>
           <div class="toolbar-group">
-            <button class="btn btn-secondary btn-sm" onclick="JB.exportInventory()">Export CSV</button>
-            <button class="btn btn-primary btn-sm" onclick="JB.openStockModal()">+ Tambah Barang / Stok</button>
+            <input id="invSearch" type="search" placeholder="Cari SKU / nama barang..." value="${esc(ui.invSearch)}" />
+            <span class="badge badge-navy">Nilai Stok Aktif (HPP): ${rp(totalVal)}</span>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="JB.exportInventory()">Export CSV</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="JB.openStockModal()">+ Tambah Barang / Stok</button>
           </div>
         </div>
-        ${list.length === 0 ? `<div class="empty-state"><div class="empty-ico">📦</div><strong>Belum ada daftar stok barang</strong><p>Produk bertipe <b>Retail</b> otomatis muncul di Kasir POS & stoknya terpotong otomatis saat terjual.</p><button class="btn btn-primary btn-sm" onclick="JB.openStockModal()">+ Tambah Barang</button></div>`
+        ${list.length === 0 ? `<div class="empty-state"><div class="empty-ico">📦</div><strong>${q ? 'Barang tidak ditemukan' : 'Belum ada daftar stok barang'}</strong><p>Produk bertipe <b>Retail</b> otomatis muncul di Kasir POS & stoknya terpotong otomatis saat terjual.</p><button type="button" class="btn btn-primary btn-sm" onclick="JB.openStockModal()">+ Tambah Barang</button></div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>SKU</th><th>Nama Barang</th><th>Tipe</th><th class="num">Stok</th><th class="num">HPP</th><th class="num">Harga Jual</th><th>Status</th><th class="actions">Aksi</th></tr></thead>
             <tbody>${list.map(i => {
-              const low = num(i.stock) <= num(i.minStock);
-              return `<tr>
+              const isActive = String(i.active) !== 'false';
+              const low = isActive && num(i.stock) <= num(i.minStock);
+              return `<tr style="${isActive ? '' : 'opacity:0.6'}">
                 <td><code>${esc(i.sku || '-')}</code></td>
                 <td><b>${esc(i.name)}</b></td>
                 <td><span class="badge ${i.type === 'Retail' ? 'badge-steel' : 'badge-neutral'}">${esc(i.type)}</span></td>
                 <td class="num"><b>${num(i.stock)}</b> ${esc(i.unit)}</td>
                 <td class="num">${rp(i.costPrice)}</td>
                 <td class="num">${i.type === 'Retail' ? rp(i.sellPrice) : '-'}</td>
-                <td>${low ? '<span class="badge badge-danger">Menipis</span>' : '<span class="badge badge-ok">Aman</span>'}</td>
+                <td>${!isActive ? '<span class="badge badge-neutral">Nonaktif</span>' : (low ? '<span class="badge badge-danger">Menipis</span>' : '<span class="badge badge-ok">Aman</span>')}</td>
                 <td class="actions">
-                  <button class="btn btn-secondary btn-sm" onclick="JB.adjustStock('${esc(i.id)}',1)">+1</button>
-                  <button class="btn btn-secondary btn-sm" onclick="JB.adjustStock('${esc(i.id)}',-1)">−1</button>
-                  <button class="btn btn-secondary btn-sm" onclick="JB.openStockModal('${esc(i.id)}')">Edit</button>
-                  <button class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Inventory','${esc(i.id)}')">Hapus</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="JB.adjustStock('${esc(i.id)}',1)">+1</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="JB.adjustStock('${esc(i.id)}',-1)">−1</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="JB.openStockModal('${esc(i.id)}')">Edit</button>
+                  <button type="button" class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Inventory','${esc(i.id)}')">Hapus</button>
                 </td>
               </tr>`;
             }).join('')}</tbody></table></div>`}
@@ -1477,18 +1867,24 @@
     `;
   }
   function renderAssetsTab() {
-    const list = db.Assets;
-    const totalAsset = list.reduce((a, x) => a + num(x.buyPrice), 0);
+    const q = (ui.invSearch || '').trim().toLowerCase();
+    const list = q
+      ? db.Assets.filter(a => `${a.code} ${a.name} ${a.category} ${a.location} ${a.condition}`.toLowerCase().includes(q))
+      : db.Assets;
+    const totalAsset = db.Assets.reduce((a, x) => a + num(x.buyPrice), 0);
     return `
       <div class="card">
         <div class="toolbar">
-          <span class="badge badge-navy">Total Nilai Aset: ${rp(totalAsset)}</span>
           <div class="toolbar-group">
-            <button class="btn btn-secondary btn-sm" onclick="JB.exportAssets()">Export CSV</button>
-            <button class="btn btn-primary btn-sm" onclick="JB.openAssetModal()">+ Tambah Aset Tetap</button>
+            <input id="invSearch" type="search" placeholder="Cari kode / nama aset..." value="${esc(ui.invSearch)}" />
+            <span class="badge badge-navy">Total Nilai Aset: ${rp(totalAsset)}</span>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="JB.exportAssets()">Export CSV</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="JB.openAssetModal()">+ Tambah Aset Tetap</button>
           </div>
         </div>
-        ${list.length === 0 ? `<div class="empty-state"><div class="empty-ico">🪑</div><strong>Belum ada daftar aset tetap</strong><p>Catat kursi barber, AC, mesin clipper, CCTV, tablet POS, beserta jadwal servis & garansi.</p><button class="btn btn-primary btn-sm" onclick="JB.openAssetModal()">+ Tambah Aset</button></div>`
+        ${list.length === 0 ? `<div class="empty-state"><div class="empty-ico">🪑</div><strong>${q ? 'Aset tidak ditemukan' : 'Belum ada daftar aset tetap'}</strong><p>Catat kursi barber, AC, mesin clipper, CCTV, tablet POS, beserta jadwal servis & garansi.</p><button type="button" class="btn btn-primary btn-sm" onclick="JB.openAssetModal()">+ Tambah Aset</button></div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>Kode</th><th>Nama Aset</th><th>Kategori / Lokasi</th><th>Tgl Beli</th><th class="num">Harga Beli</th><th>Kondisi</th><th>Servis Berikutnya</th><th class="actions">Aksi</th></tr></thead>
             <tbody>${list.map(a => `<tr>
@@ -1500,8 +1896,8 @@
               <td>${statusBadge(a.condition)}</td>
               <td>${formatDateID(a.nextService)}</td>
               <td class="actions">
-                <button class="btn btn-secondary btn-sm" onclick="JB.openAssetModal('${esc(a.id)}')">Edit</button>
-                <button class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Assets','${esc(a.id)}')">Hapus</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="JB.openAssetModal('${esc(a.id)}')">Edit</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Assets','${esc(a.id)}')">Hapus</button>
               </td>
             </tr>`).join('')}</tbody></table></div>`}
       </div>
@@ -1524,7 +1920,14 @@
         <div><label class="field-label">Stok Minimum (Alert)</label><input id="ivMin" type="number" value="${num(i.minStock)}" /></div>
         <div><label class="field-label">Satuan</label><input id="ivUnit" value="${esc(i.unit || 'pcs')}" placeholder="pcs / botol / pack" /></div>
         <div><label class="field-label">HPP / Harga Beli (Rp)</label><input id="ivCost" type="number" value="${num(i.costPrice)}" /></div>
-        <div class="span-2"><label class="field-label">Harga Jual Retail (Rp — kosongkan jika Habis Pakai)</label><input id="ivSell" type="number" value="${num(i.sellPrice)}" /></div>
+        <div><label class="field-label">Harga Jual Retail (Rp — kosongkan jika Habis Pakai)</label><input id="ivSell" type="number" min="0" value="${num(i.sellPrice)}" /></div>
+        <div>
+          <label class="field-label">Status Barang</label>
+          <select id="ivActive">
+            <option value="true" ${String(i.active) !== 'false' ? 'selected' : ''}>Aktif</option>
+            <option value="false" ${String(i.active) === 'false' ? 'selected' : ''}>Nonaktif (Arsip)</option>
+          </select>
+        </div>
       </div>
     `, [
       { label: 'Batal', cls: 'btn-secondary', onClick: closeModal },
@@ -1534,8 +1937,9 @@
         await upsertRecord('Inventory', {
           id: id || uid('inv'), sku: $('#ivSku').value.trim(), name,
           type: $('#ivType').value, unit: $('#ivUnit').value.trim() || 'pcs',
-          stock: num($('#ivStock').value), minStock: num($('#ivMin').value),
-          costPrice: num($('#ivCost').value), sellPrice: num($('#ivSell').value), active: 'true'
+          stock: nonNeg($('#ivStock').value), minStock: nonNeg($('#ivMin').value),
+          costPrice: nonNeg($('#ivCost').value), sellPrice: nonNeg($('#ivSell').value),
+          active: $('#ivActive').value
         });
         closeModal(); renderInventory($('#viewContainer')); toast('Barang tersimpan!', 'ok');
       }}
@@ -1565,7 +1969,7 @@
         await upsertRecord('Assets', {
           id: id || uid('ast'), code: $('#asCode').value.trim(), name,
           category: $('#asCat').value.trim(), location: $('#asLoc').value.trim(),
-          buyDate: $('#asDate').value, buyPrice: num($('#asPrice').value),
+          buyDate: $('#asDate').value, buyPrice: nonNeg($('#asPrice').value),
           condition: $('#asCond').value, nextService: $('#asSrv').value, notes: $('#asNotes').value.trim()
         });
         closeModal(); renderInventory($('#viewContainer')); toast('Aset tersimpan!', 'ok');
@@ -1578,39 +1982,67 @@
     const tab = ui.subTab.customers || 'list';
     root.innerHTML = `
       <div class="tabs">
-        <button class="tab-btn ${tab === 'list' ? 'active' : ''}" onclick="JB.subTab('customers','list')">Database & Loyalty (${db.Customers.length})</button>
-        <button class="tab-btn ${tab === 'booking' ? 'active' : ''}" onclick="JB.subTab('customers','booking')">Jadwal Booking (${db.Bookings.length})</button>
+        <button type="button" class="tab-btn ${tab === 'list' ? 'active' : ''}" onclick="JB.subTab('customers','list')">Database & Loyalty (${db.Customers.length})</button>
+        <button type="button" class="tab-btn ${tab === 'booking' ? 'active' : ''}" onclick="JB.subTab('customers','booking')">Jadwal Booking (${db.Bookings.length})</button>
       </div>
       ${tab === 'list' ? renderCustomerListTab() : renderBookingTab()}
     `;
+    const cInp = $('#custSearch');
+    if (cInp) {
+      cInp.addEventListener('input', e => {
+        ui.custSearch = e.target.value;
+        const caret = e.target.selectionStart;
+        renderCustomers(root);
+        const inp = $('#custSearch');
+        if (inp) { inp.focus(); inp.setSelectionRange(caret, caret); }
+      });
+    }
   }
   function renderCustomerListTab() {
     const lt = Math.max(1, num(getSetting('loyaltyTarget', '8')));
+    const q = (ui.custSearch || '').trim().toLowerCase();
+    const cf = ui.custFilter || 'all';
+    const readyCount = db.Customers.filter(c => num(c.stamps) >= lt).length;
+    const idleCount = db.Customers.filter(c => c.lastVisit && daysSince(c.lastVisit) > 30).length;
+    let list = db.Customers.slice().sort((a, b) => String(a.name).localeCompare(String(b.name), 'id'));
+    if (cf === 'ready') list = list.filter(c => num(c.stamps) >= lt);
+    else if (cf === 'idle') list = list.filter(c => c.lastVisit && daysSince(c.lastVisit) > 30);
+    if (q) list = list.filter(c => `${c.name} ${c.phone} ${c.notes}`.toLowerCase().includes(q));
+
     return `
       <div class="card">
         <div class="toolbar">
-          <span class="badge badge-navy">Aturan Loyalty: ${lt}× Cukur = Gratis 1×</span>
-          <button class="btn btn-primary btn-sm" onclick="JB.openCustomerModal(false)">+ Tambah Pelanggan</button>
+          <div class="toolbar-group">
+            <input id="custSearch" type="search" placeholder="Cari nama / WA / catatan..." value="${esc(ui.custSearch)}" />
+            <button type="button" class="btn btn-sm ${cf === 'all' ? 'btn-primary' : 'btn-secondary'}" onclick="JB.setCustFilter('all')">Semua (${db.Customers.length})</button>
+            <button type="button" class="btn btn-sm ${cf === 'ready' ? 'btn-primary' : 'btn-secondary'}" onclick="JB.setCustFilter('ready')">🎁 Siap Gratis (${readyCount})</button>
+            <button type="button" class="btn btn-sm ${cf === 'idle' ? 'btn-primary' : 'btn-secondary'}" onclick="JB.setCustFilter('idle')">Pasif &gt;30hr (${idleCount})</button>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" onclick="JB.openCustomerModal(false)">+ Tambah Pelanggan</button>
         </div>
-        ${db.Customers.length === 0 ? `<div class="empty-state"><div class="empty-ico">👥</div><strong>Belum ada data pelanggan</strong><p>Simpan nama & No. WA pelanggan agar stempel loyalty otomatis terhitung setiap transaksi.</p><button class="btn btn-primary btn-sm" onclick="JB.openCustomerModal(false)">+ Tambah Pelanggan</button></div>`
+        ${list.length === 0 ? `<div class="empty-state"><div class="empty-ico">👥</div><strong>${q || cf !== 'all' ? 'Tidak ada pelanggan sesuai filter' : 'Belum ada data pelanggan'}</strong><p>Simpan nama & No. WA pelanggan agar stempel loyalty otomatis terhitung (${lt}× cukur gratis 1×).</p><button type="button" class="btn btn-primary btn-sm" onclick="JB.openCustomerModal(false)">+ Tambah Pelanggan</button></div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>Pelanggan</th><th>No. WA</th><th>Stempel Loyalty</th><th class="num">Kunjungan</th><th class="num">Total Belanja</th><th>Terakhir</th><th class="actions">Aksi</th></tr></thead>
-            <tbody>${db.Customers.map(c => `<tr>
-              <td><b>${esc(c.name)}</b>${c.notes ? `<br><small class="text-muted">${esc(c.notes)}</small>` : ''}</td>
-              <td>${esc(c.phone || '-')}</td>
-              <td>
-                <div class="stamps-row">${Array.from({ length: lt }, (_, i) => `<span class="stamp-dot ${i < num(c.stamps) ? 'on' : ''}"></span>`).join('')}</div>
-                <small class="text-muted" style="margin-left:4px">${num(c.stamps)}/${lt}</small>
-              </td>
-              <td class="num">${num(c.visits)}</td>
-              <td class="num">${rp(c.totalSpent)}</td>
-              <td>${formatDateID(c.lastVisit)}</td>
-              <td class="actions">
-                <button class="btn btn-ok btn-sm" onclick="JB.waRemind('${esc(c.id)}')">WA</button>
-                <button class="btn btn-secondary btn-sm" onclick="JB.openCustomerModal(false,'${esc(c.id)}')">Edit</button>
-                ${isOwner() ? `<button class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Customers','${esc(c.id)}')">Hapus</button>` : ''}
-              </td>
-            </tr>`).join('')}</tbody></table></div>`}
+            <tbody>${list.map(c => {
+              const ready = num(c.stamps) >= lt;
+              const idle = c.lastVisit && daysSince(c.lastVisit) > 30;
+              return `<tr>
+                <td><b>${esc(c.name)}</b> ${ready ? '<span class="badge badge-ok">Siap Gratis</span>' : ''} ${idle ? '<span class="badge badge-warn">Pasif</span>' : ''}${c.notes ? `<br><small class="text-muted">${esc(c.notes)}</small>` : ''}</td>
+                <td>${esc(c.phone || '-')}</td>
+                <td>
+                  <div class="stamps-row">${Array.from({ length: lt }, (_, i) => `<span class="stamp-dot ${i < num(c.stamps) ? 'on' : ''}"></span>`).join('')}</div>
+                  <small class="text-muted" style="margin-left:4px">${num(c.stamps)}/${lt}</small>
+                </td>
+                <td class="num">${num(c.visits)}</td>
+                <td class="num">${rp(c.totalSpent)}</td>
+                <td>${formatDateID(c.lastVisit)}</td>
+                <td class="actions">
+                  <button type="button" class="btn btn-ok btn-sm" onclick="JB.waRemind('${esc(c.id)}')">WA</button>
+                  <button type="button" class="btn btn-secondary btn-sm" onclick="JB.openCustomerModal(false,'${esc(c.id)}')">Edit</button>
+                  ${isOwner() ? `<button type="button" class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Customers','${esc(c.id)}')">Hapus</button>` : ''}
+                </td>
+              </tr>`;
+            }).join('')}</tbody></table></div>`}
       </div>
     `;
   }
@@ -1660,8 +2092,8 @@
         if (!name) { toast('Nama pelanggan wajib diisi.', 'err'); return; }
         const saved = await upsertRecord('Customers', {
           id: id || uid('cst'), name, phone: $('#cuPhone').value.trim(),
-          stamps: num($('#cuStamps').value), visits: num(c.visits),
-          totalSpent: num(c.totalSpent), lastVisit: c.lastVisit || '', notes: $('#cuNotes').value.trim()
+          stamps: nonNeg($('#cuStamps').value), visits: nonNeg(c.visits),
+          totalSpent: nonNeg(c.totalSpent), lastVisit: c.lastVisit || '', notes: $('#cuNotes').value.trim()
         });
         closeModal();
         if (fromPOS) { ui.posCustomerId = saved.id; renderPOS($('#viewContainer')); }
@@ -1672,8 +2104,18 @@
   }
   function openBookingModal(id = null) {
     const b = id ? db.Bookings.find(x => x.id === id) : { date: todayStr(), time: '16:00', customerId: '', customerName: '', phone: '', serviceIds: '', serviceNames: '', capsterId: '', status: 'Menunggu', notes: '' };
+    const sortedCusts = db.Customers.slice().sort((a, b2) => String(a.name).localeCompare(String(b2.name), 'id'));
+    const svcOptions = db.Services.filter(s => String(s.active) !== 'false' || s.id === b.serviceIds);
+    const staffOptions = db.Staff.filter(s => String(s.active) !== 'false' || s.id === b.capsterId);
     openModal(id ? 'Edit Booking' : 'Tambah Booking', `
       <div class="form-grid">
+        <div class="span-2">
+          <label class="field-label">Pilih dari Pelanggan Terdaftar (opsional)</label>
+          <select id="bkCustPick">
+            <option value="">-- Input manual / Pelanggan baru --</option>
+            ${sortedCusts.map(c => `<option value="${esc(c.id)}" ${b.customerId === c.id ? 'selected' : ''}>${esc(c.name)}${c.phone ? ' (' + esc(c.phone) + ')' : ''}</option>`).join('')}
+          </select>
+        </div>
         <div><label class="field-label">Tanggal</label><input id="bkDate" type="date" value="${esc(b.date)}" /></div>
         <div><label class="field-label">Jam</label><input id="bkTime" type="time" value="${esc(b.time)}" /></div>
         <div><label class="field-label">Nama Pelanggan *</label><input id="bkName" value="${esc(b.customerName)}" /></div>
@@ -1682,20 +2124,24 @@
           <label class="field-label">Layanan</label>
           <select id="bkSvc">
             <option value="">-- Bebas / Tulis manual --</option>
-            ${db.Services.map(s => `<option value="${esc(s.id)}" ${b.serviceIds === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+            ${svcOptions.map(s => `<option value="${esc(s.id)}" ${b.serviceIds === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
           </select>
+        </div>
+        <div>
+          <label class="field-label">Layanan Manual (jika bebas)</label>
+          <input id="bkSvcManual" value="${b.serviceIds ? '' : esc(b.serviceNames)}" placeholder="mis. Potong + Cuci" />
         </div>
         <div>
           <label class="field-label">Capster</label>
           <select id="bkCap">
             <option value="">-- Siapa saja --</option>
-            ${db.Staff.map(s => `<option value="${esc(s.id)}" ${b.capsterId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
+            ${staffOptions.map(s => `<option value="${esc(s.id)}" ${b.capsterId === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}
           </select>
         </div>
         <div><label class="field-label">Status</label>
           <select id="bkStatus">${['Menunggu','Dikerjakan','Selesai','Batal'].map(s => `<option ${b.status === s ? 'selected' : ''}>${s}</option>`).join('')}</select>
         </div>
-        <div><label class="field-label">Catatan</label><input id="bkNotes" value="${esc(b.notes)}" /></div>
+        <div class="span-2"><label class="field-label">Catatan</label><input id="bkNotes" value="${esc(b.notes)}" /></div>
       </div>
     `, [
       { label: 'Batal', cls: 'btn-secondary', onClick: closeModal },
@@ -1704,15 +2150,23 @@
         if (!name) { toast('Nama pelanggan wajib diisi.', 'err'); return; }
         const svcId = $('#bkSvc').value;
         const svc = db.Services.find(s => s.id === svcId);
+        const manualName = $('#bkSvcManual').value.trim();
         await upsertRecord('Bookings', {
           id: id || uid('bkg'), date: $('#bkDate').value, time: $('#bkTime').value,
-          customerId: b.customerId || '', customerName: name, phone: $('#bkPhone').value.trim(),
-          serviceIds: svcId, serviceNames: svc ? svc.name : (b.serviceNames || ''),
+          customerId: $('#bkCustPick').value || '', customerName: name, phone: $('#bkPhone').value.trim(),
+          serviceIds: svcId, serviceNames: svc ? svc.name : manualName,
           capsterId: $('#bkCap').value, status: $('#bkStatus').value, notes: $('#bkNotes').value.trim()
         });
         closeModal(); renderCustomers($('#viewContainer')); toast('Booking tersimpan!', 'ok');
       }}
     ]);
+    $('#bkCustPick')?.addEventListener('change', e => {
+      const cust = db.Customers.find(c => c.id === e.target.value);
+      if (cust) {
+        $('#bkName').value = cust.name;
+        if (cust.phone) $('#bkPhone').value = cust.phone;
+      }
+    });
   }
   function bookingToPOS(id) {
     const b = db.Bookings.find(x => x.id === id);
@@ -1776,18 +2230,21 @@
         ${db.Staff.length === 0 ? `<div class="empty-state"><div class="empty-ico">🪪</div><strong>Belum ada data capster</strong><p>Tambahkan Capster Senior & Junior beserta gaji pokok, target kepala & bonus per kepala.</p><button class="btn btn-primary btn-sm" onclick="JB.openStaffModal()">+ Tambah Capster</button></div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>Nama</th><th>Level</th><th class="num">Gaji Pokok</th><th class="num">Target Kepala/Bln</th><th class="num">Bonus/Kepala</th><th>No. WA</th><th class="actions">Aksi</th></tr></thead>
-            <tbody>${db.Staff.map(s => `<tr>
-              <td><b>${esc(s.name)}</b></td>
+            <tbody>${db.Staff.map(s => {
+              const isAct = String(s.active) !== 'false';
+              return `<tr style="${isAct ? '' : 'opacity:0.6'}">
+              <td><b>${esc(s.name)}</b> ${isAct ? '' : '<span class="badge badge-neutral">Nonaktif</span>'}</td>
               <td><span class="badge ${s.level === 'Senior' ? 'badge-navy' : 'badge-steel'}">${esc(s.level)}</span></td>
               <td class="num">${rp(s.baseSalary)}</td>
               <td class="num">${num(s.targetHeads)}</td>
               <td class="num">${rp(s.bonusPerHead)}</td>
               <td>${esc(s.phone || '-')}</td>
               <td class="actions">
-                <button class="btn btn-secondary btn-sm" onclick="JB.openStaffModal('${esc(s.id)}')">Edit</button>
-                <button class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Staff','${esc(s.id)}')">Hapus</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="JB.openStaffModal('${esc(s.id)}')">Edit</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Staff','${esc(s.id)}')">Hapus</button>
               </td>
-            </tr>`).join('')}</tbody></table></div>`}
+            </tr>`;
+            }).join('')}</tbody></table></div>`}
       </div>
     `;
   }
@@ -1842,8 +2299,10 @@
         ${payroll.length === 0 ? `<div class="empty-state"><p>Belum ada capster terdaftar.</p></div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>Capster</th><th class="num">Kepala Aktual</th><th class="num">Target</th><th class="num">Kelebihan</th><th class="num">Gaji Pokok</th><th class="num">Bonus</th><th class="num">Total Terima</th><th class="actions">Slip</th></tr></thead>
-            <tbody>${payroll.map(p => `<tr>
-              <td><b>${esc(p.name)}</b> <span class="badge badge-neutral">${esc(p.level)}</span></td>
+            <tbody>${payroll.map(p => {
+              const recorded = isPayrollRecorded(p.name, ui.month);
+              return `<tr>
+              <td><b>${esc(p.name)}</b> <span class="badge badge-neutral">${esc(p.level)}</span> ${recorded ? '<span class="badge badge-ok">Dicatat</span>' : ''}</td>
               <td class="num"><b>${p.heads}</b></td>
               <td class="num">${num(p.targetHeads)}</td>
               <td class="num text-ok">${p.excess > 0 ? '+' + p.excess : '0'}</td>
@@ -1851,10 +2310,11 @@
               <td class="num text-ok">${rp(p.bonus)}</td>
               <td class="num"><b>${rp(p.totalPay)}</b></td>
               <td class="actions">
-                <button class="btn btn-ok btn-sm" onclick="JB.waSlip('${esc(p.id)}')">WA</button>
-                <button class="btn btn-secondary btn-sm" onclick="JB.recordPayrollExpense('${esc(p.id)}')">Catat Biaya</button>
+                <button type="button" class="btn btn-ok btn-sm" onclick="JB.waSlip('${esc(p.id)}')">WA</button>
+                <button type="button" class="btn ${recorded ? 'btn-secondary' : 'btn-primary'} btn-sm" onclick="JB.recordPayrollExpense('${esc(p.id)}')">${recorded ? 'Catat Lagi' : 'Catat Biaya'}</button>
               </td>
-            </tr>`).join('')}
+            </tr>`;
+            }).join('')}
             <tr class="row-total"><td colspan="6">TOTAL BEBAN GAJI & BONUS (${monthLabel(ui.month)})</td><td class="num">${rp(totalPay)}</td><td></td></tr>
             </tbody></table></div>`}
       </div>
@@ -1873,6 +2333,13 @@
         <div><label class="field-label">Bonus per Kepala (Rp)</label><input id="stBonus" type="number" value="${num(s.bonusPerHead)}" /></div>
         <div><label class="field-label">No. WhatsApp</label><input id="stPhone" value="${esc(s.phone)}" /></div>
         <div><label class="field-label">Tanggal Bergabung</label><input id="stJoin" type="date" value="${esc(s.joinDate)}" /></div>
+        <div>
+          <label class="field-label">Status Capster</label>
+          <select id="stActive">
+            <option value="true" ${String(s.active) !== 'false' ? 'selected' : ''}>Aktif</option>
+            <option value="false" ${String(s.active) === 'false' ? 'selected' : ''}>Nonaktif (Arsip)</option>
+          </select>
+        </div>
       </div>
     `, [
       { label: 'Batal', cls: 'btn-secondary', onClick: closeModal },
@@ -1881,9 +2348,9 @@
         if (!name) { toast('Nama capster wajib diisi.', 'err'); return; }
         await upsertRecord('Staff', {
           id: id || uid('stf'), name, level: $('#stLevel').value,
-          baseSalary: num($('#stBase').value), targetHeads: num($('#stTarget').value),
-          bonusPerHead: num($('#stBonus').value), phone: $('#stPhone').value.trim(),
-          joinDate: $('#stJoin').value, active: 'true'
+          baseSalary: nonNeg($('#stBase').value), targetHeads: nonNeg($('#stTarget').value),
+          bonusPerHead: nonNeg($('#stBonus').value), phone: $('#stPhone').value.trim(),
+          joinDate: $('#stJoin').value, active: $('#stActive').value
         });
         closeModal(); renderStaff($('#viewContainer')); toast('Capster tersimpan!', 'ok');
       }}
@@ -1895,11 +2362,14 @@
     const m = calcMonthMetrics(ui.month);
     const payroll = calcStaffPayroll(ui.month);
     const accruedPayroll = payroll.reduce((a, p) => a + p.totalPay, 0);
-    const avgTicket = m.heads > 0 ? m.serviceRev / m.heads : 0;
+    const effSvcRev = Math.max(0, m.serviceRev - (m.grossRev > 0 ? m.discount * (m.serviceRev / m.grossRev) : 0));
+    const avgTicket = m.heads > 0 ? effSvcRev / m.heads : 0;
     const avgVar = m.heads > 0 ? m.varCost / m.heads : 0;
     const contrib = avgTicket - avgVar;
     const fixedRef = m.expOpex + (m.expPayroll || accruedPayroll);
     const bepHeads = contrib > 0 ? Math.ceil(fixedRef / contrib) : 0;
+    const { topItems, peakHours } = calcTopServicesAndPeakHours(ui.month);
+    const maxPeak = Math.max(1, ...peakHours.map(x => x.count));
 
     root.innerHTML = `
       <div class="toolbar">
@@ -1960,6 +2430,35 @@
           </table></div>
         </div>
       </div>
+
+      <div class="grid-2" style="margin-top:16px">
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">Layanan & Produk Terlaris — ${monthLabel(ui.month)}</h3></div>
+          ${topItems.length === 0 ? `<div class="empty-state" style="padding:18px"><p>Belum ada transaksi bulan ini.</p></div>`
+          : `<div class="table-wrap"><table>
+              <thead><tr><th>Item</th><th>Tipe</th><th class="num">Qty</th><th class="num">Omzet Kotor</th></tr></thead>
+              <tbody>${topItems.slice(0, 8).map(it => `<tr>
+                <td><b>${esc(it.name)}</b></td>
+                <td><span class="badge ${it.kind === 'retail' ? 'badge-steel' : 'badge-neutral'}">${it.kind === 'retail' ? 'Retail' : 'Jasa'}</span></td>
+                <td class="num">${it.qty}</td>
+                <td class="num">${rp(it.revenue)}</td>
+              </tr>`).join('')}</tbody>
+            </table></div>`}
+        </div>
+
+        <div class="card">
+          <div class="card-header"><h3 class="card-title">Jam Ramai (Peak Hours) — ${monthLabel(ui.month)}</h3></div>
+          ${m.sales.length === 0 ? `<div class="empty-state" style="padding:18px"><p>Belum ada transaksi bulan ini.</p></div>`
+          : `<div class="peak-list">${peakHours.map(h => {
+              const pct = Math.round((h.count / maxPeak) * 100);
+              return `<div class="peak-row">
+                <span class="peak-label">${h.hour}</span>
+                <div class="progress-bar" style="flex:1"><span style="width:${pct}%"></span></div>
+                <span class="peak-val">${h.count} trx</span>
+              </div>`;
+            }).join('')}</div>`}
+        </div>
+      </div>
     `;
   }
   function printReport() {
@@ -2008,8 +2507,9 @@
               </select>
             </div>
             <div><label class="field-label">Teks Penutup Struk</label><input id="stRcpt" value="${s('receiptFooter')}" /></div>
+            <div class="span-2"><label class="field-label">Link Ulasan Google Maps (tampil di Struk & WA)</label><input id="stMaps" value="${s('mapsUrl')}" placeholder="https://g.page/r/..." /></div>
           </div>
-          <button class="btn btn-primary" style="margin-top:12px" onclick="JB.saveSettings()">Simpan Pengaturan</button>
+          <button type="button" class="btn btn-primary" style="margin-top:12px" onclick="JB.saveSettings()">Simpan Pengaturan</button>
         </div>
 
         <div class="card">
@@ -2039,18 +2539,21 @@
         ${db.Services.length === 0 ? `<div class="empty-state" style="padding:20px"><p>Belum ada menu layanan. Tambahkan layanan seperti Reguler Cut, Kids Cut, atau Full Grooming.</p></div>`
         : `<div class="table-wrap"><table>
             <thead><tr><th>Layanan</th><th>Kategori</th><th class="num">Harga Normal</th><th class="num">Harga Promo</th><th class="num">Biaya Variabel</th><th class="num">Durasi</th><th class="actions">Aksi</th></tr></thead>
-            <tbody>${db.Services.map(sv => `<tr>
-              <td><b>${esc(sv.name)}</b></td>
+            <tbody>${db.Services.map(sv => {
+              const isAct = String(sv.active) !== 'false';
+              return `<tr style="${isAct ? '' : 'opacity:0.6'}">
+              <td><b>${esc(sv.name)}</b> ${isAct ? '' : '<span class="badge badge-neutral">Nonaktif</span>'}</td>
               <td>${esc(sv.category || '-')}</td>
               <td class="num">${rp(sv.priceNormal)}</td>
               <td class="num">${num(sv.pricePromo) > 0 ? rp(sv.pricePromo) : '-'}</td>
               <td class="num">${rp(sv.varCost)}</td>
               <td class="num">${num(sv.duration)} mnt</td>
               <td class="actions">
-                <button class="btn btn-secondary btn-sm" onclick="JB.openServiceModal('${esc(sv.id)}')">Edit</button>
-                <button class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Services','${esc(sv.id)}')">Hapus</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="JB.openServiceModal('${esc(sv.id)}')">Edit</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" onclick="JB.delItem('Services','${esc(sv.id)}')">Hapus</button>
               </td>
-            </tr>`).join('')}</tbody></table></div>`}
+            </tr>`;
+            }).join('')}</tbody></table></div>`}
       </div>
 
       <div class="card">
@@ -2086,7 +2589,14 @@
         <div><label class="field-label">Durasi (menit)</label><input id="svDur" type="number" value="${num(sv.duration || 30)}" /></div>
         <div><label class="field-label">Harga Normal (Rp) *</label><input id="svNorm" type="number" value="${num(sv.priceNormal)}" /></div>
         <div><label class="field-label">Harga Promo (Rp — 0 = sama)</label><input id="svPromo" type="number" value="${num(sv.pricePromo)}" /></div>
-        <div class="span-2"><label class="field-label">Biaya Variabel / Consumables per Sesi (Rp)</label><input id="svVar" type="number" value="${num(sv.varCost)}" placeholder="mis. 2000 (shampo, silet, neck strip)" /></div>
+        <div><label class="field-label">Biaya Variabel / Consumables per Sesi (Rp)</label><input id="svVar" type="number" min="0" value="${num(sv.varCost)}" placeholder="mis. 2000 (shampo, silet, neck strip)" /></div>
+        <div>
+          <label class="field-label">Status Layanan</label>
+          <select id="svActive">
+            <option value="true" ${String(sv.active) !== 'false' ? 'selected' : ''}>Aktif (Tampil di POS)</option>
+            <option value="false" ${String(sv.active) === 'false' ? 'selected' : ''}>Nonaktif (Arsip)</option>
+          </select>
+        </div>
       </div>
     `, [
       { label: 'Batal', cls: 'btn-secondary', onClick: closeModal },
@@ -2095,8 +2605,9 @@
         if (!name) { toast('Nama layanan wajib diisi.', 'err'); return; }
         await upsertRecord('Services', {
           id: id || uid('svc'), name, category: $('#svCat').value.trim() || 'Potong',
-          priceNormal: num($('#svNorm').value), pricePromo: num($('#svPromo').value),
-          varCost: num($('#svVar').value), duration: num($('#svDur').value) || 30, active: 'true'
+          priceNormal: nonNeg($('#svNorm').value), pricePromo: nonNeg($('#svPromo').value),
+          varCost: nonNeg($('#svVar').value), duration: Math.max(1, nonNeg($('#svDur').value) || 30),
+          active: $('#svActive').value
         });
         closeModal(); renderSettings($('#viewContainer')); toast('Layanan tersimpan!', 'ok');
       }}
@@ -2120,6 +2631,13 @@
             ${db.Staff.map(st => `<option value="${esc(st.id)}" ${u.capsterId === st.id ? 'selected' : ''}>${esc(st.name)}</option>`).join('')}
           </select>
         </div>
+        <div class="span-2">
+          <label class="field-label">Status Akun</label>
+          <select id="usActive" ${id === 'usr_owner' ? 'disabled' : ''}>
+            <option value="true" ${String(u.active) !== 'false' ? 'selected' : ''}>Aktif</option>
+            <option value="false" ${String(u.active) === 'false' ? 'selected' : ''}>Nonaktif</option>
+          </select>
+        </div>
       </div>
     `, [
       { label: 'Batal', cls: 'btn-secondary', onClick: closeModal },
@@ -2128,16 +2646,25 @@
         const newPin = $('#usPin').value.trim();
         if (!name) { toast('Nama akun wajib diisi.', 'err'); return; }
         if (!id && !newPin) { toast('PIN wajib diisi untuk akun baru.', 'err'); return; }
+        if (newPin && !PIN_REGEX.test(newPin)) { toast('PIN harus 4–6 digit angka.', 'err'); return; }
+        if (newPin && !cfg.gasUrl) {
+          const dup = db.Users.find(x => String(x.id) !== String(id || '') && String(x.pin) === newPin);
+          if (dup) { toast(`PIN sudah dipakai oleh akun "${dup.name}".`, 'err'); return; }
+        }
         const rec = {
           id: id || uid('usr'), name, role: id === 'usr_owner' ? 'owner' : $('#usRole').value,
-          capsterId: $('#usCap').value, active: 'true'
+          capsterId: $('#usCap').value, active: id === 'usr_owner' ? 'true' : $('#usActive').value
         };
         if (newPin) {
           if (cfg.gasUrl) rec.newPin = newPin;
           else rec.pin = newPin;
         }
         await upsertRecord('Users', rec);
-        if (id && session.user && session.user.id === id && newPin && lastUpsertGasOk) session.pin = newPin;
+        if (!lastUpsertGasOk && cfg.gasUrl) {
+          renderSettings($('#viewContainer'));
+          return;
+        }
+        if (id && session.user && session.user.id === id && newPin) session.pin = newPin;
         closeModal(); renderSettings($('#viewContainer')); toast('Akun tersimpan!', 'ok');
       }}
     ]);
@@ -2150,7 +2677,8 @@
     setMonth(ym) { ui.month = ym; renderCurrentView(); },
     setAttDate(d) { ui.attDate = d; renderStaff($('#viewContainer')); },
     posFilter(f) { ui.posFilter = f; renderPOS($('#viewContainer')); },
-    setPos(k, v, rerender = false) { ui[k] = k === 'posDiscount' ? num(v) : v; if (rerender) renderPOS($('#viewContainer')); },
+    setPos(k, v, rerender = false) { ui[k] = k === 'posDiscount' ? nonNeg(v) : v; if (rerender) renderPOS($('#viewContainer')); },
+    setCustFilter(f) { ui.custFilter = f; renderCustomers($('#viewContainer')); },
     setPosCustomer(cid) { ui.posCustomerId = cid; ui.posRedeemLoyalty = false; renderPOS($('#viewContainer')); },
     toggleRedeem() { ui.posRedeemLoyalty = !ui.posRedeemLoyalty; renderPOS($('#viewContainer')); },
     setPayMethod(m) { ui.posPayMethod = m; ui.posPaid = ''; renderPOS($('#viewContainer')); },
@@ -2160,14 +2688,24 @@
       const subtotal = ui.posCart.reduce((a, it) => a + it.price * it.qty, 0);
       const cust = db.Customers.find(c => c.id === ui.posCustomerId);
       const lt = Math.max(1, num(getSetting('loyaltyTarget', '8')));
-      const firstSvc = ui.posCart.find(it => it.kind === 'service');
-      const loyDisc = (ui.posRedeemLoyalty && cust && num(cust.stamps) >= lt && firstSvc) ? firstSvc.price : 0;
-      const total = Math.max(0, subtotal - num(ui.posDiscount) - loyDisc);
-      const ch = Math.max(0, num(ui.posPaid) - total);
+      const loyaltyTargetItem = getLoyaltyTargetItem(ui.posCart);
+      const loyDisc = (ui.posRedeemLoyalty && cust && num(cust.stamps) >= lt && loyaltyTargetItem) ? num(loyaltyTargetItem.price) : 0;
+      const total = Math.max(0, subtotal - nonNeg(ui.posDiscount) - loyDisc);
+      const ch = Math.max(0, nonNeg(ui.posPaid) - total);
       const el = $('#posChangeDisp'); if (el) el.textContent = rp(ch);
     },
     addCart(kind, id) {
       const existing = ui.posCart.find(x => x.kind === kind && x.id === id);
+      if (kind === 'retail') {
+        const inv = db.Inventory.find(x => x.id === id);
+        if (!inv) return;
+        const avail = num(inv.stock);
+        const nextQty = existing ? existing.qty + 1 : 1;
+        if (nextQty > avail) {
+          toast(`Stok ${inv.name} tidak mencukupi (sisa ${avail} ${inv.unit || 'pcs'}).`, 'err');
+          return;
+        }
+      }
       if (existing) { existing.qty += 1; }
       else if (kind === 'service') {
         const s = db.Services.find(x => x.id === id);
@@ -2179,15 +2717,27 @@
       renderPOS($('#viewContainer'));
     },
     cartQty(idx, delta) {
-      if (!ui.posCart[idx]) return;
-      ui.posCart[idx].qty += delta;
-      if (ui.posCart[idx].qty <= 0) ui.posCart.splice(idx, 1);
+      const item = ui.posCart[idx];
+      if (!item) return;
+      if (delta > 0 && item.kind === 'retail') {
+        const inv = db.Inventory.find(x => x.id === item.id);
+        const avail = inv ? num(inv.stock) : 0;
+        if (item.qty + delta > avail) {
+          toast(`Stok ${item.name} tersisa ${avail} ${inv?.unit || 'pcs'}.`, 'err');
+          return;
+        }
+      }
+      item.qty += delta;
+      if (item.qty <= 0) ui.posCart.splice(idx, 1);
       renderPOS($('#viewContainer'));
     },
-    clearCart() { ui.posCart = []; ui.posDiscount = 0; ui.posPaid = ''; ui.posRedeemLoyalty = false; renderPOS($('#viewContainer')); },
+    clearCart() { ui.posCart = []; ui.posDiscount = 0; ui.posPaid = ''; ui.posNotes = ''; ui.posRedeemLoyalty = false; ui.posBookingId = ''; renderPOS($('#viewContainer')); },
     checkout: checkoutPOS,
+    voidSale,
+    openShiftClosing,
+    delExpense,
     printReceipt, waReceipt,
-    delSale(id) { confirmDialog('Hapus Transaksi', 'Hapus transaksi ini? (Stok retail tidak dikembalikan otomatis.)', async () => { await deleteRecord('Sales', id); renderPOS($('#viewContainer')); toast('Transaksi dihapus.', 'ok'); }); },
+    delSale: voidSale,
     delItem(table, id) { confirmDialog('Hapus Data', 'Yakin ingin menghapus data ini?', async () => { await deleteRecord(table, id); renderCurrentView(); toast('Data dihapus.', 'ok'); }); },
     openPlanModal, openExpenseModal, openStockModal, openAssetModal, openCustomerModal, openBookingModal, openStaffModal, openServiceModal, openUserModal,
     bookingToPOS,
@@ -2220,12 +2770,20 @@
     },
     async recordPayrollExpense(capId) {
       const p = calcStaffPayroll(ui.month).find(x => x.id === capId); if (!p) return;
-      await upsertRecord('Expenses', {
-        id: uid('exp'), date: todayStr(), type: 'OpEx', category: 'Gaji & Bonus Capster',
-        description: `Gaji & Bonus ${p.name} (${monthLabel(ui.month)})`, inventoryId: '', qty: 0,
-        amount: p.totalPay, paymentMethod: 'Transfer', vendor: p.name, notes: `${p.heads} kepala`, createdBy: session.user.id
-      });
-      toast(`Gaji ${p.name} (${rp(p.totalPay)}) dicatat ke Pembelian & OpEx!`, 'ok');
+      const savePayroll = async () => {
+        await upsertRecord('Expenses', {
+          id: uid('exp'), date: todayStr(), type: 'OpEx', category: 'Gaji & Bonus Capster',
+          description: `Gaji & Bonus ${p.name} (${monthLabel(ui.month)})`, inventoryId: '', qty: 0,
+          amount: p.totalPay, paymentMethod: 'Transfer', vendor: p.name, notes: `${p.heads} kepala`, createdBy: session.user.id
+        });
+        renderStaff($('#viewContainer'));
+        toast(`Gaji ${p.name} (${rp(p.totalPay)}) dicatat ke Pembelian & OpEx!`, 'ok');
+      };
+      if (isPayrollRecorded(p.name, ui.month)) {
+        confirmDialog('Gaji Sudah Dicatat', `Gaji & bonus ${p.name} untuk periode ${monthLabel(ui.month)} sudah pernah dicatat. Tetap catat ulang?`, savePayroll);
+      } else {
+        await savePayroll();
+      }
     },
     async saveSettings() {
       const pairs = {
@@ -2233,14 +2791,37 @@
         address: $('#stAddr').value.trim(),
         phone: $('#stPhone').value.trim(),
         openHours: $('#stHours').value.trim(),
-        capitalBudget: String(num($('#stCap').value)),
-        loyaltyTarget: String(Math.max(1, num($('#stLoy').value))),
+        capitalBudget: String(nonNeg($('#stCap').value)),
+        loyaltyTarget: String(Math.max(1, nonNeg($('#stLoy').value))),
         priceMode: $('#stPmode').value,
-        receiptFooter: $('#stRcpt').value.trim()
+        receiptFooter: $('#stRcpt').value.trim(),
+        mapsUrl: $('#stMaps').value.trim()
       };
-      for (const [key, value] of Object.entries(pairs)) await upsertRecord('Settings', { key, value }, true);
+      const items = Object.entries(pairs).map(([key, value]) => ({ key, value }));
+      items.forEach(item => {
+        const idx = db.Settings.findIndex(r => String(r.key) === item.key);
+        if (idx >= 0) db.Settings[idx] = item; else db.Settings.push(item);
+      });
+      saveLocalDB();
+
+      let ok = true;
+      if (cfg.gasUrl) {
+        const payload = { action: 'batchUpsertSettings', items };
+        try {
+          setSyncPill('syncing', 'Menyimpan pengaturan...');
+          const out = await gasCall(payload);
+          if (!out?.ok) throw new Error(out?.error || 'Gagal menyimpan pengaturan');
+          setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
+        } catch (err) {
+          ok = false;
+          if (isNetworkOrRetryableError(err)) enqueueAction(payload);
+          setSyncPill('error', 'Tersimpan Lokal');
+          toast(`Tersimpan lokal (GAS: ${err.message})`, 'err');
+        }
+      }
+      syncCartPricesToMode();
       applyHeaderChrome();
-      toast('Pengaturan tersimpan!', 'ok');
+      if (ok) toast('Pengaturan tersimpan!', 'ok');
     },
     async testGas() {
       setSyncPill('syncing', 'Menguji...');
@@ -2269,11 +2850,27 @@
       reader.onload = async () => {
         try {
           const parsed = JSON.parse(reader.result);
-          TABLES.forEach(t => { if (Array.isArray(parsed[t])) db[t] = parsed[t]; });
-          saveLocalDB();
-          if (cfg.gasUrl) await gasCall({ action: 'bulkImport', data: db });
+          const candidate = JSON.parse(JSON.stringify(db));
+          TABLES.forEach(t => { if (Array.isArray(parsed[t])) candidate[t] = parsed[t]; });
+          if (cfg.gasUrl) {
+            setSyncPill('syncing', 'Mengunggah backup...');
+            const out = await gasCall({ action: 'bulkImport', data: candidate });
+            if (!out?.ok) throw new Error(out?.error || 'Restore ke Google Sheets ditolak');
+            db = candidate;
+            // Hapus field PIN teks biasa di memori lokal lalu tarik ulang versi bersih dari Sheets
+            await syncFromGAS(true);
+            setSyncPill('online', `Google Sheets • ${nowTimeStr()}`);
+          } else {
+            db = candidate;
+            saveLocalDB();
+          }
           applyHeaderChrome(); renderCurrentView(); toast('Restore data berhasil!', 'ok');
-        } catch (err) { toast(`File backup tidak valid: ${err.message}`, 'err'); }
+        } catch (err) {
+          if (cfg.gasUrl) setSyncPill('error', 'Restore Gagal');
+          toast(`Restore gagal: ${err.message}`, 'err');
+        } finally {
+          input.value = '';
+        }
       };
       reader.readAsText(file);
     },
@@ -2320,9 +2917,18 @@
       if (!isOwner()) return;
       const next = getSetting('priceMode', 'normal') === 'promo' ? 'normal' : 'promo';
       await upsertRecord('Settings', { key: 'priceMode', value: next }, true);
+      syncCartPricesToMode();
       applyHeaderChrome();
       if (ui.view === 'pos') renderPOS($('#viewContainer'));
       toast(`Mode harga diubah ke: ${next.toUpperCase()}`, 'ok');
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !$('#modalOverlay').classList.contains('hidden')) closeModal();
+    });
+    window.addEventListener('online', () => {
+      if (session.user && pendingQueue.length > 0) {
+        syncFromGAS(false);
+      }
     });
     $('#btnMenuToggle').addEventListener('click', () => { $('#sidebar').classList.add('open'); $('#sidebarBackdrop').classList.remove('hidden'); });
     $('#btnCloseSidebar').addEventListener('click', () => { $('#sidebar').classList.remove('open'); $('#sidebarBackdrop').classList.add('hidden'); });
@@ -2330,9 +2936,16 @@
     $('#btnModalClose').addEventListener('click', closeModal);
     $('#modalOverlay').addEventListener('click', e => { if (e.target.id === 'modalOverlay') closeModal(); });
 
-    // Live WIB clock
+    // Live WIB clock + deteksi ganti hari otomatis (midnight rollover)
     const tick = () => {
-      $('#liveClock').textContent = `${formatDateID(todayStr())} • ${nowTimeStr()} WIB`;
+      const today = todayStr();
+      if (today !== ui.lastToday) {
+        ui.lastToday = today;
+        ui.month = currentMonth();
+        ui.attDate = today;
+        if (session.user) renderCurrentView();
+      }
+      $('#liveClock').textContent = `${formatDateID(today)} • ${nowTimeStr()} WIB`;
     };
     tick(); setInterval(tick, 30000);
     animLoginCard();

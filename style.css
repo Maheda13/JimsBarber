@@ -36,6 +36,7 @@
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0F172A;
   --surface: #1E293B;
   --surface-alt: #273449;
@@ -365,6 +366,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-sp
 td.center, th.center { text-align: center; }
 td.actions { white-space: nowrap; text-align: right; }
 .row-total td { background: var(--surface-alt) !important; font-weight: 800; border-top: 2px solid var(--navy); }
+[data-theme="dark"] .row-total td { border-top-color: var(--steel); }
 .text-ok { color: var(--ok); font-weight: 700; }
 .text-danger { color: var(--danger); font-weight: 700; }
 .text-muted { color: var(--muted); }
@@ -436,6 +438,10 @@ td.actions { white-space: nowrap; text-align: right; }
 .progress-bar > span { display: block; height: 100%; background: var(--navy); border-radius: 999px; transition: width 0.25s ease; }
 .progress-bar.accent > span { background: var(--accent); }
 .progress-bar.ok > span { background: var(--ok); }
+.peak-list { display: flex; flex-direction: column; gap: 7px; }
+.peak-row { display: flex; align-items: center; gap: 10px; font-size: 12.5px; }
+.peak-label { width: 44px; font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.peak-val { width: 48px; text-align: right; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; flex-shrink: 0; }
 
 /* ================= ALERT BANNER ================= */
 .alert-bar {
@@ -497,6 +503,7 @@ td.actions { white-space: nowrap; text-align: right; }
 .print-receipt-area, .print-report-area { display: none; }
 
 @media print {
+  @page { margin: 8mm; }
   body { background: #FFF !important; color: #000 !important; }
   #loginScreen, #appShell, #modalOverlay, #toastStack { display: none !important; }
 
